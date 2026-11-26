@@ -1,0 +1,23 @@
+# Verity API only.
+#
+# Flagsmith itself is NOT defined here: its deployment is documented in infra/flagsmith/README.md
+# and has not been run in this repository yet (Docker was unavailable when this was written).
+# Build and run of this service are also UNVERIFIED.
+#
+#   cp .env.example .env   # then edit
+#   docker compose up --build
+services:
+  verity-api:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    ports:
+      - "8080:8080"
+    environment:
+      # From inside a container, a Flagsmith published on the host is usually reachable at
+      # http://host.docker.internal:8000 - set VERITY_FLAGSMITH_API_URL accordingly.
+      VERITY_FLAGSMITH_API_URL: ${VERITY_FLAGSMITH_API_URL:-}
+      VERITY_FLAGSMITH_ADMIN_API_KEY: ${VERITY_FLAGSMITH_ADMIN_API_KEY:-}
+      VERITY_FLAGSMITH_AUTH_SCHEME: ${VERITY_FLAGSMITH_AUTH_SCHEME:-Api-Key}
+      VERITY_FLAGSMITH_ENVIRONMENT_KEY: ${VERITY_FLAGSMITH_ENVIRONMENT_KEY:-}
+      VERITY_LOG_LEVEL: ${VERITY_LOG_LEVEL:-INFO}
