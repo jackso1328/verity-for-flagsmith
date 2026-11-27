@@ -16,18 +16,24 @@ Not done: live verification against a running Flagsmith (Docker is not installed
    replace the hand-written test doubles with captured fixtures.
 4. Decide the warehouse path (Flagsmith DB for the demo vs. ClickHouse via ingestion-server) and the refresh question.
 5. Confirm which environment key the events endpoint accepts.
+*(Blocked on the current developer machine because Docker is not installed; arranged separately before final submission.)*
 
-## Phase 3: Canary ⬜
+## Phase 3: Peek Guard (offline statistical simulation) ✅
 
+- Dedicated `verity.peek_guard` package using Python standard library + Pydantic (no heavy dependencies).
+- Reproducible Monte Carlo A/A simulation (`p_control == p_treatment`) comparing fixed-horizon testing,
+  repeated unadjusted peeking, and Bonferroni-adjusted peeking with 95% Wilson intervals and a minimum
+  expected cell count ($\ge 5$) guard on the one-sided two-proportion z-test.
+- Exposed via `verity peek simulate` with clear scope disclaimers confirming it is a frequentist threshold
+  simulation and does not reproduce Flagsmith's Bayesian calculations.
+
+## Phase 4: Canary ⬜
+
+- Requires live Flagsmith verification (Phase 2) first; remains `UNKNOWN` until then.
 - Operator-created dedicated flag, metric and experiment (never production flags).
 - Generate deterministic synthetic traffic (opaque IDs, no personal data) with known exposure/conversion counts.
 - Send via the SDK events endpoint, then compare Flagsmith's exposures/results (and optionally the events table
   via read-only SQL) with the expected counts. Report GREEN/YELLOW/RED/UNKNOWN per check.
-
-## Phase 4: Peek Guard ⬜
-
-- Simulate repeated looks under no true effect; report false-positive rate of a naive threshold rule.
-- Phrase results as limitations of interpretation, not as claims about Flagsmith's correctness.
 
 ## Phase 5: dashboard, CI, submission ⬜
 

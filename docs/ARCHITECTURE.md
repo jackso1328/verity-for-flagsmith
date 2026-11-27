@@ -25,8 +25,8 @@ Self-hosted Flagsmith  ──►  Experiment event collection  ──►  Experi
 |---|---|
 | Flags, multivariate variants, bucketing, experiment lifecycle | **Flagsmith** |
 | Event ingestion, warehouse storage, results calculation (lift, credible interval, win probability, SRM) | **Flagsmith** |
-| Checking that a real pipeline end to end produces the events and results it should (Canary) | **Verity** (not implemented) |
-| Explaining the risk of repeated looks at an experiment (Peek Guard) | **Verity** (not implemented) |
+| Checking that a real pipeline end to end produces the events and results it should (Canary) | **Verity** (not implemented; reported as `UNKNOWN`) |
+| Simulating how repeated looks inflate frequentist false-positive rates in A/A tests (Peek Guard) | **Verity** (implemented offline in `verity.peek_guard`) |
 | Combining check outcomes into GREEN / YELLOW / RED / UNKNOWN | **Verity** (implemented) |
 | Never changing production flag configuration | **Verity**, by design (the HTTP client has no write methods) |
 
@@ -50,12 +50,13 @@ Verity does **not** re-implement Flagsmith's experiment calculations.
 | `integrations/flagsmith/client.py` | Read-only `httpx` client (GET only), error translation, no secrets in messages |
 | `integrations/flagsmith/parsing.py`, `models.py` | Pure response parsing into Verity models |
 | `integrations/flagsmith/source.py` | `ExperimentationSource` interface and the Management API implementation |
-| `integrations/flagsmith/checks.py` | Phase 1 integration checks; always reports Canary as UNKNOWN |
+| `integrations/flagsmith/checks.py` | Integration checks; always reports Canary as UNKNOWN |
+| `peek_guard/` | Offline, reproducible Monte Carlo A/A simulator (`models.py`, `stats.py`, `simulator.py`) |
 | `api/` | FastAPI app; `GET /health[?deep=true]` |
-| `cli/main.py` | Typer CLI: `version`, `serve`, `config validate`, `check flagsmith` |
+| `cli/main.py` | Typer CLI: `version`, `serve`, `config validate`, `check flagsmith`, `peek simulate` |
 
-`canary/` and `peek_guard/` packages are intentionally **not** created yet; they will be added when
-there is real logic to put in them.
+`canary/` is intentionally **not** created yet; it will be added once a live Flagsmith environment
+and event-ingestion path are verified.
 
 ## Status semantics
 
