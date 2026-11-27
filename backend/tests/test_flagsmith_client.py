@@ -17,8 +17,11 @@ from verity.integrations.flagsmith.parsing import (
 )
 from verity.integrations.flagsmith.source import FlagsmithExperimentationSource
 
-# NOTE: the response bodies below are hand-written test doubles built from the fields found in
-# Flagsmith's serializers. They are NOT captured from a running Flagsmith instance.
+# NOTE: All tests in this file use ``httpx.MockTransport`` with hand-written test doubles built
+# from Flagsmith's serializers. They are mocked tests and are NOT captured from or proof of a
+# running Flagsmith instance.
+
+pytestmark = pytest.mark.mocked_flagsmith
 
 
 def make_client(handler: httpx.MockTransport | None = None, **kwargs: object) -> FlagsmithClient:
@@ -125,3 +128,48 @@ def test_source_builds_expected_paths() -> None:
         "/api/v1/environments/envkey/warehouse-connections/",
         "/api/v1/environments/envkey/experiments/",
     ]
+
+
+def test_source_get_results_builds_expected_path() -> None:
+    paths: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        paths.append(request.url.path)
+        return httpx.Response(200, json={"as_of": None, "is_final": False, "payload": None})
+
+    with make_client(httpx.MockTransport(handler)) as client:
+        source = FlagsmithExperimentationSource(client, "envkey")
+        envelope = source.get_results(42)
+
+    assert paths == ["/api/v1/environments/envkey/experiments/42/results/"]
+    assert envelope.is_final is False
+    assert envelope.payload is None
+
+
+def test_token_auth_scheme_and_query_params_are_sent() -> None:
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200, json=[])
+
+    client = make_client(httpx.MockTransport(handler), auth_scheme="Token")
+    client.get_json("/api/v1/environments/abc/experiments/", params={"status": "running"})
+    assert seen[0].headers["Authorization"] == "Token the-key"
+    assert seen[0].url.params["status"] == "running"
+
+
+def test_timeout_is_translated_to_unreachable_without_leaking_key() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ReadTimeout("slow server", request=request)
+
+    with pytest.raises(FlagsmithUnreachable) as info:
+        make_client(httpx.MockTransport(handler)).get_json("/api/v1/x/")
+    assert "the-key" not in str(info.value)
+
+
+def test_parse_warehouse_connections_rejects_malformed_items() -> None:
+    with pytest.raises(FlagsmithParseError):
+        parse_warehouse_connections({"unexpected": True})
+    with pytest.raises(FlagsmithParseError):
+        parse_warehouse_connections([{"id": "bad-id", "warehouse_type": "flagsmith"}])

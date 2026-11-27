@@ -1,3 +1,5 @@
+import pytest
+
 from verity.models import (
     CheckResult,
     HealthReport,
@@ -5,6 +7,8 @@ from verity.models import (
     VerificationStatus,
     aggregate_status,
 )
+
+pytestmark = pytest.mark.unit
 
 G, Y, R, U = (
     VerificationStatus.GREEN,

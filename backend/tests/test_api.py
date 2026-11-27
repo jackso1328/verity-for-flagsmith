@@ -1,9 +1,12 @@
+import pytest
 from fastapi.testclient import TestClient
 
 from verity.api import create_app
 from verity.config import Settings
 from verity.integrations.flagsmith.errors import FlagsmithUnreachable
 from verity.integrations.flagsmith.models import ExperimentSummary, WarehouseConnectionInfo
+
+pytestmark = pytest.mark.mocked_flagsmith
 
 
 class FakeSource:

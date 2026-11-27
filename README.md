@@ -31,7 +31,10 @@ creates, changes, pauses or deletes your flags or experiments.
 > See [docs/FLAGSMITH_INTEGRATION.md](docs/FLAGSMITH_INTEGRATION.md) for what is verified from
 > Flagsmith's source and what is still `UNVERIFIED`.
 
-## Setup
+## Local development (no Docker required)
+
+Docker is **not** required to develop, test, or lint Verity itself. You only need Docker (or a
+separate Flagsmith host) when running a live self-hosted Flagsmith instance.
 
 Requires Python 3.11+.
 
@@ -40,28 +43,37 @@ python -m venv .venv
 # Windows: .venv\Scripts\activate      Linux/macOS: source .venv/bin/activate
 pip install -e "./backend[dev]"
 
-cp .env.example .env        # then edit; .env is git-ignored
+cp .env.example .env        # optional for local tests; .env is git-ignored
 verity --help
 verity config validate      # exit 0 only if all required settings are present
 verity check flagsmith      # live, read-only; exit 0 GREEN, 1 YELLOW, 2 RED, 3 UNKNOWN
 verity serve                # http://127.0.0.1:8080/health  (add ?deep=true for live checks)
 ```
 
-Run the tests and static checks:
+### Tests and static checks
 
 ```bash
 cd backend
-pytest
+pytest                      # all local tests (unit + mocked Flagsmith)
+pytest -m unit              # pure unit tests (config, status model, CLI)
+pytest -m mocked_flagsmith  # mocked HTTP/source tests (NOT proof of live connectivity)
 ruff check .
-mypy
+ruff format --check .
+mypy --strict
 ```
 
-### Running Flagsmith
+| Test category | Command | Status |
+|---|---|---|
+| **Local unit tests** | `pytest -m unit` | Implemented and passing |
+| **Mocked Flagsmith API tests** | `pytest -m mocked_flagsmith` | Implemented and passing (uses `httpx.MockTransport` and in-memory doubles) |
+| **Live integration tests** | `verity check flagsmith` / `/health?deep=true` | **Pending** — requires a running self-hosted Flagsmith server |
+
+### Running Flagsmith (for future live integration)
 
 See [infra/flagsmith/README.md](infra/flagsmith/README.md). In short, Flagsmith's own
 `docker-compose.yml` sets `EXPERIMENTATION_ENABLED: 'true'` and lets you pick the **Flagsmith
-database** warehouse for evaluation. Verity's `docker-compose.yml` defines only the Verity API; its
-build has not been verified yet.
+database** warehouse for evaluation. Verity's `docker-compose.yml` defines only the Verity API for
+future containerised deployment; its build has not been verified yet.
 
 ## Documentation
 

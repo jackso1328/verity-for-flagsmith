@@ -5,11 +5,12 @@ Status key: ✅ done · 🔜 next · ⬜ later. Nothing below is claimed beyond 
 ## Phase 1: foundation ✅
 
 Package, typed config, status model, read-only Flagsmith client/parser/checks, `/health`, CLI, tests, docs.
-Not done: live verification against a running Flagsmith.
+Strengthened with mocked HTTP tests (`httpx.MockTransport`) and `unit` / `mocked_flagsmith` markers.
+Not done: live verification against a running Flagsmith (Docker is not installed on the current machine).
 
 ## Phase 2: run Flagsmith and verify the integration 🔜
 
-1. On a machine with Docker, run Flagsmith from its `docker-compose.yml` (`infra/flagsmith/README.md`).
+1. On a machine with Docker (or a separate Flagsmith host), run Flagsmith from its `docker-compose.yml` (`infra/flagsmith/README.md`).
 2. Enable the **Flagsmith database** warehouse, create a project, an environment, and an organisation API key.
 3. Run `verity check flagsmith` and `GET /health?deep=true` against it; record real response bodies and
    replace the hand-written test doubles with captured fixtures.

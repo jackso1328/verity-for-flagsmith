@@ -4,6 +4,8 @@ from typer.testing import CliRunner
 from verity import __version__
 from verity.cli.main import app
 
+pytestmark = pytest.mark.unit
+
 runner = CliRunner()
 
 
@@ -46,3 +48,10 @@ def test_check_flagsmith_without_config_is_unknown_exit_3() -> None:
     result = runner.invoke(app, ["check", "flagsmith"])
     assert result.exit_code == 3
     assert "Overall: UNKNOWN" in result.output
+
+
+def test_config_validate_rejects_invalid_url(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("VERITY_FLAGSMITH_API_URL", "not-a-valid-url")
+    result = runner.invoke(app, ["config", "validate"])
+    assert result.exit_code == 2
+    assert "Invalid configuration" in result.output

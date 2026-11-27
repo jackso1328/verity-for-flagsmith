@@ -2,6 +2,8 @@ import pytest
 
 from verity.config import ConfigurationError, Settings
 
+pytestmark = pytest.mark.unit
+
 
 def test_empty_environment_reports_all_flagsmith_vars_missing() -> None:
     settings = Settings(_env_file=None)
@@ -52,3 +54,19 @@ def test_redacted_never_contains_secret_values(complete_settings: Settings) -> N
     assert "env-key-123" not in dumped
     assert "set (hidden)" in dumped
     assert "super-secret-admin-key" not in repr(complete_settings)
+
+
+def test_invalid_auth_scheme_and_port_are_rejected() -> None:
+    with pytest.raises(ValueError):
+        Settings(_env_file=None, flagsmith_auth_scheme="Bearer")  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        Settings(_env_file=None, api_port=70000)
+    with pytest.raises(ValueError):
+        Settings(_env_file=None, flagsmith_request_timeout_seconds=0)
+
+
+def test_warehouse_url_is_validated_and_normalised() -> None:
+    settings = Settings(_env_file=None, warehouse_clickhouse_url="http://localhost:8123/")
+    assert settings.warehouse_clickhouse_url == "http://localhost:8123"
+    with pytest.raises(ValueError):
+        Settings(_env_file=None, warehouse_clickhouse_url="not-a-url")

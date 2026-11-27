@@ -34,6 +34,10 @@ packages = ["src/verity"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-ra"
+markers = [
+    "unit: Pure local unit tests with no external service dependencies.",
+    "mocked_flagsmith: Mocked Flagsmith HTTP/source tests (not proof of live connectivity).",
+]
 
 [tool.ruff]
 line-length = 100
