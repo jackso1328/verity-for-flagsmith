@@ -26,11 +26,11 @@ creates, changes, pauses or deletes your flags or experiments.
 - Unit tests and mocked HTTP tests (no live Flagsmith has been connected yet).
 
 > [!IMPORTANT]
-> **Honest status:** the live Flagsmith integration has **not** been exercised against a running
-> Flagsmith instance. `verity check flagsmith` and `/health?deep=true` are implemented and unit-tested
-> with test doubles only. Until Canary exists, the overall status is always `UNKNOWN`, by design.
-> See [docs/FLAGSMITH_INTEGRATION.md](docs/FLAGSMITH_INTEGRATION.md) for what is verified from
-> Flagsmith's source and what is still `UNVERIFIED`.
+> **Honest status:**
+> - **Peek Guard** (`verity peek simulate`) is **implemented** and runs completely offline.
+> - **Canary** (`canary_pipeline`) is **not implemented** and always reports `UNKNOWN`, so Verity's overall health/check status is never `GREEN` yet.
+> - **Live Flagsmith integration:** local development requires **no Docker**. A manual GitHub Actions workflow ([`.github/workflows/flagsmith-live-smoke.yml`](.github/workflows/flagsmith-live-smoke.yml)) has been added to spin up a real disposable self-hosted Flagsmith stack on `ubuntu-24.04` and run `verity check flagsmith` against it; live connectivity remains **pending** until that workflow is triggered and verified on GitHub.
+> - See [docs/FLAGSMITH_INTEGRATION.md](docs/FLAGSMITH_INTEGRATION.md) for what is verified from Flagsmith's source/docs vs. still `UNVERIFIED` at runtime.
 
 ## Local development (no Docker required)
 
@@ -90,14 +90,26 @@ mypy --strict
 |---|---|---|
 | **Local unit tests** | `pytest -m unit` | Implemented and passing |
 | **Mocked Flagsmith API tests** | `pytest -m mocked_flagsmith` | Implemented and passing (uses `httpx.MockTransport` and in-memory doubles) |
-| **Live integration tests** | `verity check flagsmith` / `/health?deep=true` | **Pending** — requires a running self-hosted Flagsmith server |
+| **Live integration smoke test** | Manual GitHub Actions workflow `flagsmith-live-smoke.yml` (or local `verity check flagsmith`) | **Workflow created; live run pending** |
 
-### Running Flagsmith (for future live integration)
+### Live Flagsmith verification (via GitHub Actions or local Docker)
 
-See [infra/flagsmith/README.md](infra/flagsmith/README.md). In short, Flagsmith's own
-`docker-compose.yml` sets `EXPERIMENTATION_ENABLED: 'true'` and lets you pick the **Flagsmith
-database** warehouse for evaluation. Verity's `docker-compose.yml` defines only the Verity API for
-future containerised deployment; its build has not been verified yet.
+You do **not** need Docker locally to work on Verity. To test Verity against a real self-hosted
+Flagsmith server on GitHub's `ubuntu-24.04` runner:
+
+1. Go to **Actions → Flagsmith Live Integration Smoke** on GitHub and click **Run workflow**.
+2. The workflow downloads Flagsmith's upstream `docker-compose.yml` (`postgres`, `migrate-db`,
+   `flagsmith`, `flagsmith-task-processor`) into a temporary directory, bootstraps a disposable
+   environment with the **Flagsmith database** warehouse (*for evaluation only, not production*),
+   runs `verity config validate` and `verity check flagsmith` with a read-only Master API key,
+   publishes a sanitized Job Summary, and always destroys the containers and volumes afterwards.
+3. While Canary is unimplemented, `verity check flagsmith` is expected to exit `3` (`Overall: UNKNOWN`)
+   even when `flagsmith_configuration`, `flagsmith_api`, and `warehouse_connection` are `GREEN` and
+   `experiments_readable` is `YELLOW`/`GREEN`.
+
+See [infra/flagsmith/README.md](infra/flagsmith/README.md) for local Docker instructions as well.
+Verity's root `docker-compose.yml` defines only the Verity API container for future use; its build
+has not been verified yet.
 
 ## Documentation
 
