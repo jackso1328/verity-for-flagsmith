@@ -2,13 +2,31 @@
 
 from __future__ import annotations
 
+from typing import Annotated
+
 import typer
 
 from verity import __version__
+from verity.canary import (
+    CanaryReport,
+    CanarySpec,
+    ExecutionMode,
+    FaultMode,
+    run_live_canary,
+    run_sandbox_canary,
+)
 from verity.config import Settings, load_settings
 from verity.integrations.flagsmith.checks import run_flagsmith_checks
 from verity.models import VerificationReport, VerificationStatus
-from verity.peek_guard import PeekSimulationConfig, PeekSimulationResult, run_peek_simulation
+from verity.peek_guard import (
+    ExperimentDecisionInput,
+    PeekDecisionReport,
+    PeekSimulationConfig,
+    PeekSimulationResult,
+    evaluate_experiment_decision,
+    run_peek_simulation,
+)
+from verity.verdict import SCENARIO_PRESETS, VerityVerdictReport, evaluate_verity_verdict
 
 app = typer.Typer(
     help="Verity: check whether your Flagsmith experiment measurements can be trusted.",
@@ -18,14 +36,19 @@ app = typer.Typer(
 config_app = typer.Typer(help="Inspect and validate configuration.", no_args_is_help=True)
 check_app = typer.Typer(help="Run read-only verification checks.", no_args_is_help=True)
 peek_app = typer.Typer(
-    help="Peek Guard: offline simulation of repeated-testing false-positive risk.",
+    help="Peek Guard: simulation and decision-safety checks for repeated peeking.",
+    no_args_is_help=True,
+)
+canary_app = typer.Typer(
+    help="Ground-Truth Canary: synthetic pipeline health and fault-injection checks.",
     no_args_is_help=True,
 )
 app.add_typer(config_app, name="config")
 app.add_typer(check_app, name="check")
 app.add_typer(peek_app, name="peek")
+app.add_typer(canary_app, name="canary")
 
-# Exit codes for `verity check ...`
+# Exit codes for `verity check ...` / `verity canary ...`
 EXIT_CODES = {
     VerificationStatus.GREEN: 0,
     VerificationStatus.YELLOW: 1,
@@ -45,7 +68,7 @@ def serve(
     host: str = typer.Option(None, help="Bind address (default: VERITY_API_HOST)."),
     port: int = typer.Option(None, help="Port (default: VERITY_API_PORT)."),
 ) -> None:
-    """Run the Verity API server."""
+    """Run the Verity API and dashboard server."""
     import uvicorn
 
     settings = load_settings()
@@ -88,6 +111,60 @@ def check_flagsmith() -> None:
     raise typer.Exit(code=EXIT_CODES[report.status])
 
 
+@canary_app.command("run")
+def canary_run(
+    mode: Annotated[
+        ExecutionMode,
+        typer.Option(
+            "--mode",
+            help="Execution target: sandbox_simulation (offline) or live_flagsmith.",
+        ),
+    ] = ExecutionMode.SANDBOX_SIMULATION,
+    fault: Annotated[
+        FaultMode,
+        typer.Option(
+            "--fault",
+            help="Optional fault-injection switch to verify Canary detects broken pipelines.",
+        ),
+    ] = FaultMode.NONE,
+    exposures_per_arm: int = typer.Option(
+        250, "--exposures-per-arm", help="Synthetic exposures generated per variant."
+    ),
+    expected_event: str = typer.Option(
+        "purchase", "--expected-event", help="Case-sensitive conversion event name."
+    ),
+    feature_name: str = typer.Option(
+        "checkout_design_canary", "--feature-name", help="Multivariate Canary flag name."
+    ),
+    seed: int = typer.Option(42, "--seed", help="Random seed for deterministic generation."),
+    json_output: bool = typer.Option(False, "--json", help="Emit JSON report."),
+) -> None:
+    """Run Ground-Truth Canary to verify exposure and conversion attribution."""
+    try:
+        spec = CanarySpec(
+            feature_name=feature_name,
+            expected_event_name=expected_event,
+            exposures_per_variant=exposures_per_arm,
+            fault_mode=fault,
+            seed=seed,
+        )
+    except ValueError as exc:
+        typer.echo(f"Invalid Canary parameters:\n{exc}", err=True)
+        raise typer.Exit(code=2) from exc
+
+    if mode is ExecutionMode.LIVE_FLAGSMITH:
+        settings = _load_or_exit()
+        report = run_live_canary(settings, spec)
+    else:
+        report = run_sandbox_canary(spec)
+
+    if json_output:
+        typer.echo(report.model_dump_json(indent=2))
+    else:
+        _echo_canary_report(report)
+    raise typer.Exit(code=EXIT_CODES[report.status])
+
+
 @peek_app.command("simulate")
 def peek_simulate(
     simulations: int = typer.Option(5000, "--simulations", help="Number of A/A experiments."),
@@ -121,6 +198,175 @@ def peek_simulate(
 
     result = run_peek_simulation(config)
     _echo_peek_result(result)
+
+
+@peek_app.command("analyze")
+def peek_analyze(
+    experiment: str = typer.Option("checkout-redesign", "--experiment", help="Experiment name."),
+    control_visitors: int = typer.Option(1000, "--control-visitors", help="Control visitors."),
+    control_conversions: int = typer.Option(
+        100, "--control-conversions", help="Control conversions."
+    ),
+    treatment_visitors: int = typer.Option(
+        1000, "--treatment-visitors", help="Treatment visitors."
+    ),
+    treatment_conversions: int = typer.Option(
+        101, "--treatment-conversions", help="Treatment conversions."
+    ),
+    planned_n_per_arm: int = typer.Option(
+        2500, "--planned-n-per-arm", help="Planned sample size per arm."
+    ),
+    looks: int = typer.Option(7, "--looks", help="Number of dashboard looks performed."),
+    alpha: float = typer.Option(0.05, "--alpha", help="Nominal one-sided alpha."),
+    reported_win_prob: float | None = typer.Option(
+        None, "--reported-win-prob", help="Optional reported dashboard win probability (0..1)."
+    ),
+    json_output: bool = typer.Option(False, "--json", help="Emit JSON report."),
+) -> None:
+    """Evaluate whether an experiment's readout is safe to act on under repeated peeking."""
+    try:
+        inp = ExperimentDecisionInput(
+            experiment_name=experiment,
+            control_visitors=control_visitors,
+            control_conversions=control_conversions,
+            treatment_visitors=treatment_visitors,
+            treatment_conversions=treatment_conversions,
+            planned_n_per_arm=planned_n_per_arm,
+            looks_performed=looks,
+            nominal_alpha=alpha,
+            reported_win_probability=reported_win_prob,
+        )
+        report = evaluate_experiment_decision(inp)
+    except ValueError as exc:
+        typer.echo(f"Invalid decision parameters:\n{exc}", err=True)
+        raise typer.Exit(code=2) from exc
+
+    if json_output:
+        typer.echo(report.model_dump_json(indent=2))
+    else:
+        _echo_peek_decision(report)
+    raise typer.Exit(code=EXIT_CODES[report.status])
+
+
+@app.command("gate")
+def release_gate(
+    experiment_name: str = typer.Argument(
+        "checkout-redesign", help="Experiment identifier being gated in CI."
+    ),
+    preset: str = typer.Option(
+        "checkout_peeking_yellow",
+        "--preset",
+        help="Preset: checkout_peeking_yellow | broken_pipeline_red | cleared_rollout_green.",
+    ),
+    mode: Annotated[
+        ExecutionMode,
+        typer.Option(
+            "--mode",
+            help="Execution target: sandbox_simulation or live_flagsmith.",
+        ),
+    ] = ExecutionMode.SANDBOX_SIMULATION,
+    fail_on_yellow: bool = typer.Option(
+        True,
+        "--fail-on-yellow/--allow-yellow",
+        help="Exit non-zero when verdict is YELLOW (premature decision risk).",
+    ),
+    json_output: bool = typer.Option(False, "--json", help="Emit JSON report."),
+) -> None:
+    """CI Experiment Safety Gate combining Ground-Truth Canary and Peek Guard."""
+    if preset not in SCENARIO_PRESETS:
+        valid = ", ".join(SCENARIO_PRESETS)
+        typer.echo(f"Unknown preset '{preset}'. Choose from: {valid}", err=True)
+        raise typer.Exit(code=2)
+
+    chosen = SCENARIO_PRESETS[preset]
+    decision_inp = chosen.decision_input.model_copy(update={"experiment_name": experiment_name})
+    settings = _load_or_exit() if mode is ExecutionMode.LIVE_FLAGSMITH else None
+    report = evaluate_verity_verdict(
+        canary_spec=chosen.canary_spec,
+        decision_input=decision_inp,
+        mode=mode,
+        settings=settings,
+    )
+
+    if json_output:
+        typer.echo(report.model_dump_json(indent=2))
+    else:
+        _echo_verdict_report(report)
+
+    if report.status is VerificationStatus.GREEN:
+        raise typer.Exit(code=0)
+    if report.status is VerificationStatus.YELLOW and not fail_on_yellow:
+        raise typer.Exit(code=0)
+    raise typer.Exit(code=EXIT_CODES[report.status])
+
+
+def _echo_canary_report(report: CanaryReport) -> None:
+    mode_label = (
+        "LIVE SELF-HOSTED FLAGSMITH"
+        if report.mode is ExecutionMode.LIVE_FLAGSMITH
+        else "SANDBOX PIPELINE SIMULATION (OFFLINE)"
+    )
+    typer.echo(f"Verity Ground-Truth Canary — [{mode_label}]")
+    typer.echo("=" * 72)
+    typer.echo(f"Status          : {report.status.value}")
+    typer.echo(
+        f"Feature / Event : {report.spec.feature_name} / '{report.spec.expected_event_name}'"
+    )
+    typer.echo(f"Fault injection : {report.spec.fault_mode.value}")
+    typer.echo(
+        f"Events          : {report.events_generated} generated, "
+        f"{report.events_accepted} accepted, {report.events_rejected} rejected"
+    )
+    if report.observed_exposures:
+        typer.echo(
+            f"Exposures       : expected {report.expected_exposures} | "
+            f"observed {report.observed_exposures}"
+        )
+    if report.observed_attributed_conversions:
+        typer.echo(
+            f"Conversions     : expected {report.expected_conversions} | "
+            f"observed {report.observed_attributed_conversions}"
+        )
+    for d in report.discrepancies:
+        typer.echo(f"\nDiscrepancy [{d.category}]:")
+        typer.echo(f"  Expected     : {d.expected}")
+        typer.echo(f"  Observed     : {d.observed}")
+        typer.echo(f"  Likely cause : {d.likely_cause}")
+    typer.echo(f"\nSummary: {report.summary}")
+
+
+def _echo_peek_decision(report: PeekDecisionReport) -> None:
+    typer.echo(f"Verity Peek Guard Decision Check — {report.experiment_name}")
+    typer.echo("=" * 72)
+    typer.echo(f"Verdict         : {report.status.value} — {report.headline}")
+    typer.echo(
+        f"Conversion rate : Control {report.control_rate * 100:.2f}% vs "
+        f"Treatment {report.treatment_rate * 100:.2f}%"
+    )
+    typer.echo(f"Sample progress : {report.sample_progress_pct:.1f}% of planned horizon")
+    typer.echo(
+        f"Unadjusted peek : ~{report.simulated_unadjusted_fp_rate * 100:.1f}% "
+        "simulated A/A false-positive risk"
+    )
+    typer.echo(f"Recommendation  : {report.recommendation}")
+
+
+def _echo_verdict_report(report: VerityVerdictReport) -> None:
+    mode_label = (
+        "LIVE SELF-HOSTED FLAGSMITH"
+        if report.mode is ExecutionMode.LIVE_FLAGSMITH
+        else "SANDBOX DEMO MODE (OFFLINE)"
+    )
+    typer.echo(f"VERITY EXPERIMENT GATE — {report.experiment_name} [{mode_label}]")
+    typer.echo("=" * 72)
+    typer.echo(f"Canary (Pipeline)    : {report.canary.status.value} — {report.canary.summary}")
+    typer.echo(
+        f"Peek Guard (Decision): {report.peek_guard.status.value} — {report.peek_guard.headline}"
+    )
+    typer.echo("-" * 72)
+    typer.echo(f"VERITY VERDICT       : {report.status.value}")
+    typer.echo(f"Headline             : {report.headline}")
+    typer.echo(f"Recommendation       : {report.recommendation}")
 
 
 def _echo_peek_result(result: PeekSimulationResult) -> None:

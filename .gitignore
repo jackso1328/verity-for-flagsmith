@@ -20,8 +20,9 @@ htmlcov/
 *.key
 config/settings.local.yaml
 
-# Frontend (later phases)
+# Frontend
 node_modules/
+frontend/dist/
 
 # Editors / OS
 .idea/

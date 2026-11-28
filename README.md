@@ -2,126 +2,156 @@
 
 > **Flagsmith measures the experiment. Verity checks whether the measurement can be trusted.**
 
-Verity is an independent, open-source developer tool built around a **self-hosted
-[Flagsmith](https://github.com/Flagsmith/flagsmith)** installation. It is being built for the
-WeMakeDevs *Toggle Wars: Flagsmith Experimentation Hackathon*, Track 03 (Build on Open Source Flagsmith).
+Verity is an independent, open-source experimentation reliability and trust layer built around
+**self-hosted [Flagsmith](https://github.com/Flagsmith/flagsmith)** for the WeMakeDevs *Toggle Wars:
+The Flagsmith Experimentation Hackathon* (**Track 03 — Build on Open Source Flagsmith**).
 
-It does not replace Flagsmith and it is **read-only with respect to flag configuration**: it never
-creates, changes, pauses or deletes your flags or experiments.
+Flagsmith helps teams run feature-flagged experiments and compute variant performance. Verity sits
+alongside Flagsmith — **strictly read-only with respect to production flag configuration** — and
+checks two independent questions before your team ships an experiment winner:
 
-## Capabilities
+1. **Ground-Truth Canary (Pipeline Health):** Is your event pipeline actually recording exposures
+   and attributing conversions accurately, or are silent bugs (like `"Purchase"` vs `"purchase"`
+   case mismatches, missing variation keys, mismatched identities, or dropped events) corrupting the
+   readout?
+2. **Peek Guard (Decision Safety):** Has your experiment reached its planned sample horizon and
+   respected multiple-looks discipline, or does repeated daily dashboard peeking inflate the chance
+   of acting on random noise?
 
-| Capability | What it does | Status |
-|---|---|---|
-| **Canary** | Generate controlled synthetic traffic and check that the expected events and results show up in your real experimentation pipeline. | **Not implemented** (`UNKNOWN` until verified against a live Flagsmith environment) |
-| **Peek Guard** | Reproducible offline Monte Carlo A/A simulation demonstrating how repeated looks at a fixed significance threshold inflate false-positive risk. | **Implemented** (`verity peek simulate`, offline) |
+Think of a cricket match: **Flagsmith is the scoreboard; Canary checks whether the scoreboard is
+recording runs accurately; Peek Guard checks whether it is too early to call the match; Verity
+combines both into a single `GREEN` / `YELLOW` / `RED` / `UNKNOWN` verdict** across a CLI, a minimal
+light-themed web dashboard, and a GitHub Actions CI release gate.
 
-## What exists today
+---
 
-- Python package (`backend/`) with typed, environment-based configuration and secret redaction.
-- A shared status model: `GREEN` / `YELLOW` / `RED` / `UNKNOWN`. Missing data or failed connectivity can never be GREEN.
-- A **read-only** Flagsmith integration (config → HTTP client → response parsing → checks).
-- **Peek Guard** (`verity peek simulate`): offline, deterministic Monte Carlo A/A simulator comparing fixed-horizon testing, repeated unadjusted peeking, and Bonferroni-adjusted peeking.
-- `GET /health` (FastAPI) and a `verity` CLI (`config validate`, `check flagsmith`, `peek simulate`, `serve`).
-- Unit tests and mocked HTTP tests (no live Flagsmith has been connected yet).
+## Architecture & Workflow
 
-> [!IMPORTANT]
-> **Honest status:**
-> - **Peek Guard** (`verity peek simulate`) is **implemented** and runs completely offline.
-> - **Canary** (`canary_pipeline`) is **not implemented** and always reports `UNKNOWN`, so Verity's overall health/check status is never `GREEN` yet.
-> - **Live Flagsmith integration:** local development requires **no Docker**. A manual GitHub Actions workflow ([`.github/workflows/flagsmith-live-smoke.yml`](.github/workflows/flagsmith-live-smoke.yml)) has been added to spin up a real disposable self-hosted Flagsmith stack on `ubuntu-24.04` and run `verity check flagsmith` against it; live connectivity remains **pending** until that workflow is triggered and verified on GitHub.
-> - See [docs/FLAGSMITH_INTEGRATION.md](docs/FLAGSMITH_INTEGRATION.md) for what is verified from Flagsmith's source/docs vs. still `UNVERIFIED` at runtime.
+```mermaid
+flowchart LR
+    App["App / Checkout Simulator"] -->|"SDK Events"| FS["Self-Hosted Flagsmith"]
+    FS --> WH["Experiment Warehouse"]
+    FS -->|"Read-Only Management API"| V["Verity Engine (Canary + Peek Guard)"]
+    WH --> V
+    V --> CLI["`verity` CLI"]
+    V --> UI["Minimal Light Dashboard"]
+    V --> CI["GitHub Actions Release Gate"]
+```
 
-## Local development (no Docker required)
+- **Never mutates production flags:** `FlagsmithClient` exposes `GET` requests only. Verity never
+  creates, modifies, pauses, or deletes production feature flags.
+- **Honest status model (`RED > UNKNOWN > YELLOW > GREEN`):** Missing configuration or unreachable
+  services always produce `UNKNOWN`, never `GREEN`. Sandbox simulations are explicitly labelled
+  `sandbox_simulation` and never claim connectivity to a live Flagsmith server.
 
-Docker is **not** required to develop, test, or lint Verity itself. You only need Docker (or a
-separate Flagsmith host) when running a live self-hosted Flagsmith instance.
+---
 
-Requires Python 3.11+.
+## Quick Start (No Docker Required for Local Development)
+
+Requires **Python 3.11+** (and **Node.js 20+** if building the web dashboard).
 
 ```bash
+# 1. Install the Verity Python package & CLI
 python -m venv .venv
 # Windows: .venv\Scripts\activate      Linux/macOS: source .venv/bin/activate
 pip install -e "./backend[dev]"
 
-cp .env.example .env        # optional for local tests; .env is git-ignored
-verity --help
-verity config validate      # exit 0 only if all required settings are present
-verity check flagsmith      # live, read-only; exit 0 GREEN, 1 YELLOW, 2 RED, 3 UNKNOWN
-verity peek simulate        # offline Monte Carlo A/A simulation (no Flagsmith connection needed)
-verity serve                # http://127.0.0.1:8080/health  (add ?deep=true for live checks)
+# 2. Build the minimal light-themed React + TypeScript dashboard
+cd frontend
+npm install
+npm run build
+cd ..
+
+# 3. Launch the unified API + Dashboard server at http://127.0.0.1:8080
+verity serve
 ```
 
-### Peek Guard: simulating repeated-testing risk (offline)
+Open **<http://127.0.0.1:8080>** to explore:
+1. **Combined Verdict:** Interactive checkout experiment presets (`YELLOW` premature peek, `RED`
+   case-mismatch pipeline failure, `GREEN` cleared rollout).
+2. **Checkout Demo & Canary:** Side-by-side checkout variants + 5 fault-injection switches with
+   automated root-cause diagnosis.
+3. **Peek Guard Lab:** Reproducible Monte Carlo A/A simulator + Experiment Decision-Safety Inspector.
+4. **Self-Hosted Flagsmith & CI Gate:** Live `/health?deep=true` diagnostics + copyable CI YAML.
 
-Run a reproducible synthetic A/A simulation locally without Docker or a Flagsmith server:
+---
+
+## CLI Commands
 
 ```bash
-verity peek simulate \
-  --simulations 5000 \
-  --baseline-rate 0.10 \
-  --max-n-per-arm 1000 \
-  --looks 10 \
-  --alpha 0.05 \
-  --seed 42
+# Validate Flagsmith environment configuration (secrets are always redacted)
+verity config validate
+
+# Run live read-only checks against self-hosted Flagsmith
+verity check flagsmith
+
+# Run Ground-Truth Canary (healthy vs injected case-mismatch bug)
+verity canary run --mode sandbox_simulation --fault none
+verity canary run --mode sandbox_simulation --fault case_mismatch
+
+# Run offline Monte Carlo A/A simulation of repeated peeking (5,000 runs)
+verity peek simulate --simulations 5000 --baseline-rate 0.10 --max-n-per-arm 1000 --looks 10 --alpha 0.05 --seed 42
+
+# Evaluate decision safety on an experiment snapshot
+verity peek analyze --experiment checkout-redesign \
+  --control-visitors 1000 --control-conversions 100 \
+  --treatment-visitors 1000 --treatment-conversions 122 \
+  --planned-n-per-arm 2500 --looks 7 --reported-win-prob 0.96
+
+# Enforce the combined CI Experiment Safety Gate (exit 0 GREEN, 1 YELLOW, 2 RED, 3 UNKNOWN)
+verity gate checkout-redesign --preset cleared_rollout_green
 ```
 
-- **Why repeated peeking inflates false positives:** A conventional fixed-horizon test sets a nominal one-sided threshold $\alpha$ (e.g. `0.05`) assuming you check the test **once** at the planned sample size. Checking cumulative data repeatedly and stopping as soon as $p < \alpha$ gives random noise multiple chances to cross the boundary.
-- **What the A/A simulation demonstrates:** Both Control and Treatment are simulated with the **exact same true conversion rate** (`baseline-rate`), so there is **no true treatment effect** and every significant result is a false positive. Peek Guard compares:
-  1. **Policy A — Fixed-horizon:** tests once at `max-n-per-arm` using $\alpha$.
-  2. **Policy B — Repeated unadjusted peeking:** tests at all `looks` cumulative checkpoints using $\alpha$ at each look.
-  3. **Policy C — Bonferroni-adjusted peeking:** tests at all `looks` checkpoints using $\alpha / \text{looks}$ per look.
-- **Assumptions:** Independent Bernoulli conversions accumulated across scheduled looks; pooled one-sided two-proportion z-test ($H_1: p_{\text{treatment}} > p_{\text{control}}$) evaluated only when all four expected counts in the $2 \times 2$ contingency table are $\ge 5$ (insufficient-sample looks are skipped and never counted as significant); 95% Wilson score confidence intervals for the empirical false-positive rates.
-- **Important scope note:** Peek Guard is an educational simulation of a classical frequentist threshold rule. It **does not reproduce, audit, or validate Flagsmith's Bayesian experiment engine**, and never claims that Flagsmith's probability-to-win metric is miscalibrated.
+---
 
-### Tests and static checks
+## Connecting a Self-Hosted Flagsmith Instance
+
+- **Option A — GitHub Actions Live Smoke Workflow (no local Docker needed):** Trigger
+  [`.github/workflows/flagsmith-live-smoke.yml`](.github/workflows/flagsmith-live-smoke.yml)
+  (`Actions → Flagsmith Live Integration Smoke → Run workflow`) to boot Flagsmith's official
+  Docker Compose stack (`postgres`, `migrate-db`, `flagsmith`, `flagsmith-task-processor`) on an
+  isolated `ubuntu-24.04` runner, bootstrap a disposable environment with the evaluation-only
+  **Flagsmith database** warehouse, run `verity check flagsmith`, and tear down all volumes.
+- **Option B — Local Docker:** Copy `.env.example` to `.env` and follow
+  [infra/flagsmith/README.md](infra/flagsmith/README.md).
+
+> [!IMPORTANT]
+> **Methodology & Verification Transparency:**
+> - **Peek Guard** models a classical frequentist one-sided two-proportion z-test (minimum expected
+>   cell count $\ge 5$) on synthetic A/A trials. It is an educational decision-safety tool and does
+>   **not** reproduce or claim miscalibration of Flagsmith's Bayesian engine.
+> - **Sandbox vs. Live Canary:** `--mode sandbox_simulation` emulates Flagsmith's verified ingestion
+>   and per-identity join rules offline for instant local testing and CI demos; `--mode live_flagsmith`
+>   posts synthetic telemetry to `<VERITY_FLAGSMITH_API_URL>/api/v1/events/` and queries warehouse
+>   metadata via GET-only Management API calls (returning `UNKNOWN` whenever Flagsmith is unconfigured
+>   or unreachable).
+
+---
+
+## Running Tests & Static Analysis
 
 ```bash
+# Backend checks
 cd backend
-pytest                      # all local tests (unit + mocked Flagsmith)
-pytest -m unit              # pure unit tests (config, status model, CLI)
-pytest -m mocked_flagsmith  # mocked HTTP/source tests (NOT proof of live connectivity)
+pytest                      # all unit + mocked Flagsmith tests
+pytest -m unit              # pure local unit tests
+pytest -m mocked_flagsmith  # mocked HTTP tests (httpx.MockTransport)
 ruff check .
 ruff format --check .
 mypy --strict
+
+# Frontend type-check & production build
+cd ../frontend
+npm run build
 ```
-
-| Test category | Command | Status |
-|---|---|---|
-| **Local unit tests** | `pytest -m unit` | Implemented and passing |
-| **Mocked Flagsmith API tests** | `pytest -m mocked_flagsmith` | Implemented and passing (uses `httpx.MockTransport` and in-memory doubles) |
-| **Live integration smoke test** | Manual GitHub Actions workflow `flagsmith-live-smoke.yml` (or local `verity check flagsmith`) | **Workflow created; live run pending** |
-
-### Live Flagsmith verification (via GitHub Actions or local Docker)
-
-You do **not** need Docker locally to work on Verity. To test Verity against a real self-hosted
-Flagsmith server on GitHub's `ubuntu-24.04` runner:
-
-1. Go to **Actions → Flagsmith Live Integration Smoke** on GitHub and click **Run workflow**.
-2. The workflow downloads Flagsmith's upstream `docker-compose.yml` (`postgres`, `migrate-db`,
-   `flagsmith`, `flagsmith-task-processor`) into a temporary directory, bootstraps a disposable
-   environment with the **Flagsmith database** warehouse (*for evaluation only, not production*),
-   runs `verity config validate` and `verity check flagsmith` with a read-only Master API key,
-   publishes a sanitized Job Summary, and always destroys the containers and volumes afterwards.
-3. While Canary is unimplemented, `verity check flagsmith` is expected to exit `3` (`Overall: UNKNOWN`)
-   even when `flagsmith_configuration`, `flagsmith_api`, and `warehouse_connection` are `GREEN` and
-   `experiments_readable` is `YELLOW`/`GREEN`.
-
-See [infra/flagsmith/README.md](infra/flagsmith/README.md) for local Docker instructions as well.
-Verity's root `docker-compose.yml` defines only the Verity API container for future use; its build
-has not been verified yet.
 
 ## Documentation
 
+- [Competition & Project Blueprint](docs/COMPETITION_AND_PROJECT_PLAN.md)
 - [Architecture](docs/ARCHITECTURE.md)
-- [Flagsmith integration findings (verified / unverified)](docs/FLAGSMITH_INTEGRATION.md)
-- [Implementation plan](docs/IMPLEMENTATION_PLAN.md)
-
-## Security
-
-- Credentials are read only from environment variables (or a local, git-ignored `.env`).
-- Secrets are never logged or printed (`verity config validate` shows only "set (hidden)").
-- Synthetic events (later phases) will contain no personal data.
+- [Flagsmith Integration Findings](docs/FLAGSMITH_INTEGRATION.md)
+- [Implementation Plan](docs/IMPLEMENTATION_PLAN.md)
+- [Self-Hosted Flagsmith Setup](infra/flagsmith/README.md)
 
 ## License
 

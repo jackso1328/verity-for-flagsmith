@@ -17,7 +17,7 @@ def no_dotenv(monkeypatch: pytest.MonkeyPatch, tmp_path: pytest.TempPathFactory)
 def test_help_lists_commands() -> None:
     result = runner.invoke(app, ["--help"])
     assert result.exit_code == 0
-    for word in ("version", "serve", "config", "check", "peek"):
+    for word in ("version", "serve", "config", "check", "peek", "canary", "gate"):
         assert word in result.output
 
 

@@ -1,0 +1,65 @@
+name: Verity CI and Experiment Safety Gate
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  backend-and-gate:
+    name: Backend Checks, Tests & Release Gate Demo
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Verity backend
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e "./backend[dev]"
+
+      - name: Ruff lint, format check, and strict mypy
+        working-directory: backend
+        run: |
+          ruff check .
+          ruff format --check .
+          mypy --strict
+
+      - name: Run pytest suite
+        working-directory: backend
+        run: pytest -q
+
+      - name: Verify Experiment Safety Gate (cleared rollout passes, premature/broken blocks)
+        run: |
+          verity gate checkout-redesign --preset cleared_rollout_green
+          set +e
+          verity gate checkout-redesign --preset checkout_peeking_yellow
+          YELLOW_EXIT=$?
+          verity gate checkout-redesign --preset broken_pipeline_red
+          RED_EXIT=$?
+          set -e
+          test "${YELLOW_EXIT}" -eq 1
+          test "${RED_EXIT}" -eq 2
+
+  frontend-build:
+    name: Frontend Type-Check & Production Bundle
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install and build frontend
+        working-directory: frontend
+        run: |
+          npm ci
+          npm run build

@@ -1,5 +1,11 @@
 """Peek Guard: offline Monte Carlo A/A simulation of repeated-testing false-positive risk."""
 
+from verity.peek_guard.evaluator import (
+    ExperimentDecisionInput,
+    PeekDecisionReport,
+    evaluate_experiment_decision,
+    two_arm_srm_p_value,
+)
 from verity.peek_guard.models import (
     PeekSimulationConfig,
     PeekSimulationResult,
@@ -22,18 +28,22 @@ from verity.peek_guard.stats import (
 )
 
 __all__ = [
+    "ExperimentDecisionInput",
     "MIN_EXPECTED_CELL_COUNT",
+    "PeekDecisionReport",
     "PeekSimulationConfig",
     "PeekSimulationResult",
     "PolicyResult",
     "TrajectoryEvaluation",
     "WilsonInterval",
     "ZTestOutcome",
+    "evaluate_experiment_decision",
     "evaluate_trajectory",
     "generate_look_schedule",
     "one_sided_two_proportion_z_test",
     "run_peek_simulation",
     "sample_binomial",
     "simulate_aa_trajectory",
+    "two_arm_srm_p_value",
     "wilson_confidence_interval",
 ]
