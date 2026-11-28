@@ -23,6 +23,7 @@ config/settings.local.yaml
 # Frontend
 node_modules/
 frontend/dist/
+*.tsbuildinfo
 
 # Editors / OS
 .idea/

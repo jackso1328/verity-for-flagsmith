@@ -22,55 +22,45 @@ import type {
   VerityVerdictReport,
 } from "./types";
 
-type TabKey = "overview" | "canary" | "peek" | "ci";
+type TabKey = "verdict" | "canary" | "peek" | "ci";
 
-const FAULT_LABELS: Record<FaultMode, { title: string; hint: string }> = {
+const FAULTS: Record<FaultMode, { label: string; desc: string }> = {
   none: {
-    title: "Healthy Instrumentation (No Fault)",
-    hint: "Emits `$flag_exposure` with variant keys and matching `'purchase'` events.",
+    label: "none (healthy pipeline)",
+    desc: "Sends valid `$flag_exposure` variation keys and matching `'purchase'` events.",
   },
   case_mismatch: {
-    title: "Case Mismatch ('Purchase' vs 'purchase')",
-    hint: "Simulates an SDK typo sending `'Purchase'` while the Flagsmith metric expects `'purchase'`.",
+    label: "case_mismatch ('Purchase' != 'purchase')",
+    desc: "Injects case typo: emits `'Purchase'` while metric expects `'purchase'`.",
   },
   missing_variant_key: {
-    title: "Missing Variation Key on Exposure",
-    hint: "Simulates a multivariate option created without a variation key -> 0 exposures attributed.",
+    label: "missing_variant_key (blank exposure value)",
+    desc: "Emits exposures with empty variation key -> 0 attributed exposures.",
   },
   unidentified_conversion: {
-    title: "Mismatched User Identity on Conversion",
-    hint: "Exposure uses user ID while conversion uses anonymous session ID -> join fails.",
+    label: "unidentified_conversion (id mismatch)",
+    desc: "Emits conversion under anonymous session ID instead of exposure user ID.",
   },
   dropped_events: {
-    title: "80% Dropped Conversion Telemetry",
-    hint: "Simulates network/flush loss before buffered conversion events reach the warehouse.",
+    label: "dropped_events (80% loss)",
+    desc: "Drops 4 of every 5 conversion events prior to ingestion.",
   },
 };
 
-function StatusBadge({
-  status,
-  label,
-}: {
-  status: VerificationStatus;
-  label?: string;
-}) {
-  return (
-    <span className={`badge badge-${status}`}>
-      <span className="badge-dot" />
-      {label ?? status}
-    </span>
-  );
+function Tag({ status, text }: { status: VerificationStatus; text?: string }) {
+  return <span className={`tag tag-${status}`}>{text ?? status}</span>;
 }
 
 export default function App() {
-  const [activeTab, setActiveTab] = useState<TabKey>("overview");
+  const [tab, setTab] = useState<TabKey>("verdict");
   const [presets, setPresets] = useState<ScenarioPreset[]>([]);
   const [flagsmithConfigured, setFlagsmithConfigured] = useState(false);
   const [missingVars, setMissingVars] = useState<string[]>([]);
   const [selectedPresetId, setSelectedPresetId] = useState("checkout_peeking_yellow");
+  const [copied, setCopied] = useState(false);
 
   const [verdict, setVerdict] = useState<VerityVerdictReport | null>(null);
-  const [verdictLoading, setVerdictLoading] = useState(false);
+  const [verdictBusy, setVerdictBusy] = useState(false);
 
   const [canaryMode, setCanaryMode] = useState<ExecutionMode>("sandbox_simulation");
   const [canarySpec, setCanarySpec] = useState<CanarySpec>({
@@ -86,7 +76,7 @@ export default function App() {
     seed: 42,
   });
   const [canaryReport, setCanaryReport] = useState<CanaryReport | null>(null);
-  const [canaryLoading, setCanaryLoading] = useState(false);
+  const [canaryBusy, setCanaryBusy] = useState(false);
 
   const [simConfig, setSimConfig] = useState<PeekSimulationConfig>({
     simulations: 5000,
@@ -97,7 +87,7 @@ export default function App() {
     seed: 42,
   });
   const [simResult, setSimResult] = useState<PeekSimulationResult | null>(null);
-  const [simLoading, setSimLoading] = useState(false);
+  const [simBusy, setSimBusy] = useState(false);
 
   const [decisionInput, setDecisionInput] = useState<ExperimentDecisionInput>({
     experiment_name: "checkout-redesign",
@@ -114,11 +104,11 @@ export default function App() {
     seed: 42,
   });
   const [decisionReport, setDecisionReport] = useState<PeekDecisionReport | null>(null);
-  const [decisionLoading, setDecisionLoading] = useState(false);
+  const [decisionBusy, setDecisionBusy] = useState(false);
 
-  const [healthReport, setHealthReport] = useState<HealthReport | null>(null);
-  const [healthLoading, setHealthLoading] = useState(false);
-  const [errorBanner, setErrorBanner] = useState<string | null>(null);
+  const [health, setHealth] = useState<HealthReport | null>(null);
+  const [healthBusy, setHealthBusy] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
 
   useEffect(() => {
     void (async () => {
@@ -128,241 +118,234 @@ export default function App() {
         setFlagsmithConfigured(meta.flagsmith_configured);
         setMissingVars(meta.missing_flagsmith_vars);
 
-        const initial = meta.presets[0];
-        if (initial) {
-          setSelectedPresetId(initial.id);
+        const first = meta.presets[0];
+        if (first) {
+          setSelectedPresetId(first.id);
           const v = await evaluateVerdict(
             "sandbox_simulation",
-            initial.canary_spec,
-            initial.decision_input,
+            first.canary_spec,
+            first.decision_input,
           );
           setVerdict(v);
           setCanaryReport(v.canary);
           setDecisionReport(v.peek_guard);
           setSimResult(v.peek_guard.simulation);
         }
-        const shallow = await fetchHealth(false);
-        setHealthReport(shallow);
-      } catch (err) {
-        setErrorBanner(err instanceof Error ? err.message : String(err));
+        setHealth(await fetchHealth(false));
+      } catch (e) {
+        setErr(e instanceof Error ? e.message : String(e));
       }
     })();
   }, []);
 
-  async function handleSelectPreset(preset: ScenarioPreset) {
-    setSelectedPresetId(preset.id);
-    setVerdictLoading(true);
-    setErrorBanner(null);
+  async function selectPreset(p: ScenarioPreset) {
+    setSelectedPresetId(p.id);
+    setVerdictBusy(true);
+    setErr(null);
     try {
-      const next = await evaluateVerdict(
-        "sandbox_simulation",
-        preset.canary_spec,
-        preset.decision_input,
-      );
-      setVerdict(next);
-    } catch (err) {
-      setErrorBanner(err instanceof Error ? err.message : String(err));
+      setVerdict(await evaluateVerdict("sandbox_simulation", p.canary_spec, p.decision_input));
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e));
     } finally {
-      setVerdictLoading(false);
+      setVerdictBusy(false);
     }
   }
 
-  async function handleRunCanary() {
-    setCanaryLoading(true);
-    setErrorBanner(null);
+  async function triggerCanary() {
+    setCanaryBusy(true);
+    setErr(null);
     try {
-      const res = await runCanary(canaryMode, canarySpec);
-      setCanaryReport(res);
-    } catch (err) {
-      setErrorBanner(err instanceof Error ? err.message : String(err));
+      setCanaryReport(await runCanary(canaryMode, canarySpec));
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e));
     } finally {
-      setCanaryLoading(false);
+      setCanaryBusy(false);
     }
   }
 
-  async function handleRunSimulation() {
-    setSimLoading(true);
-    setErrorBanner(null);
+  async function triggerSim() {
+    setSimBusy(true);
+    setErr(null);
     try {
-      const res = await runPeekSimulation(simConfig);
-      setSimResult(res);
-    } catch (err) {
-      setErrorBanner(err instanceof Error ? err.message : String(err));
+      setSimResult(await runPeekSimulation(simConfig));
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e));
     } finally {
-      setSimLoading(false);
+      setSimBusy(false);
     }
   }
 
-  async function handleAnalyzeDecision() {
-    setDecisionLoading(true);
-    setErrorBanner(null);
+  async function triggerDecision() {
+    setDecisionBusy(true);
+    setErr(null);
     try {
-      const res = await runPeekAnalyze(decisionInput);
-      setDecisionReport(res);
-    } catch (err) {
-      setErrorBanner(err instanceof Error ? err.message : String(err));
+      setDecisionReport(await runPeekAnalyze(decisionInput));
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e));
     } finally {
-      setDecisionLoading(false);
+      setDecisionBusy(false);
     }
   }
 
-  async function handleCheckHealth(deep: boolean) {
-    setHealthLoading(true);
-    setErrorBanner(null);
+  async function triggerHealth(deep: boolean) {
+    setHealthBusy(true);
+    setErr(null);
     try {
-      const res = await fetchHealth(deep);
-      setHealthReport(res);
-    } catch (err) {
-      setErrorBanner(err instanceof Error ? err.message : String(err));
+      setHealth(await fetchHealth(deep));
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e));
     } finally {
-      setHealthLoading(false);
+      setHealthBusy(false);
     }
   }
+
+  function copyCmd(text: string) {
+    void navigator.clipboard?.writeText(text);
+    setCopied(true);
+    setTimeout(() => setCopied(false), 1400);
+  }
+
+  const gateCmd = verdict
+    ? `verity gate ${verdict.experiment_name} --preset ${selectedPresetId}`
+    : "verity gate checkout-redesign";
 
   return (
-    <div className="app-shell">
-      <header className="topbar">
-        <div className="topbar-inner">
-          <div className="brand">
-            <div className="brand-mark">V</div>
+    <div className="page">
+      <div className="column">
+        <header className="header">
+          <div className="header-top">
             <div>
-              <div className="brand-title">Verity for Flagsmith</div>
-              <div className="brand-subtitle">
-                Flagsmith measures the experiment. Verity checks whether the measurement can be trusted.
-              </div>
+              <span className="tool-name mono">verity</span>
+              <span className="tool-ver mono">v0.1.0 · read-only flagsmith inspector</span>
             </div>
-          </div>
-
-          <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-            <StatusBadge
+            <Tag
               status={flagsmithConfigured ? "GREEN" : "UNKNOWN"}
-              label={
-                flagsmithConfigured
-                  ? "Flagsmith Env Configured"
-                  : "Sandbox Mode · Live Flagsmith Unconfigured"
-              }
+              text={flagsmithConfigured ? "env: configured" : "env: sandbox (offline)"}
             />
           </div>
-        </div>
-      </header>
+          <p className="tool-tagline">
+            Flagsmith measures the experiment. Verity checks whether the pipeline is healthy and the
+            decision is safe to act on.
+          </p>
+        </header>
 
-      <nav className="nav-bar">
-        <div className="nav-inner">
+        <nav className="tabs" aria-label="Primary views">
           {(
             [
-              ["overview", "1. Combined Verdict"],
-              ["canary", "2. Checkout Demo & Canary"],
-              ["peek", "3. Peek Guard Lab"],
-              ["ci", "4. Self-Hosted Flagsmith & CI Gate"],
+              ["verdict", "./verdict"],
+              ["canary", "./canary"],
+              ["peek", "./peek-guard"],
+              ["ci", "./flagsmith-ci"],
             ] as const
           ).map(([key, label]) => (
             <button
               key={key}
               type="button"
-              className={`nav-tab ${activeTab === key ? "active" : ""}`}
-              onClick={() => setActiveTab(key)}
+              className={`tab-btn ${tab === key ? "active" : ""}`}
+              onClick={() => setTab(key)}
             >
               {label}
             </button>
           ))}
-        </div>
-      </nav>
+        </nav>
 
-      <main className="main-container">
-        {errorBanner && (
-          <div className="discrepancy-box">
-            <strong>Request Error:</strong> {errorBanner}
-          </div>
-        )}
+        <main className="stack">
+          {err && (
+            <div className="alert-err mono">
+              error: {err}
+            </div>
+          )}
 
-        {activeTab === "overview" && (
-          <>
-            <section className="card">
-              <div className="card-header">
-                <div>
-                  <h2 className="card-title">Interactive Checkout Experiment Scenarios</h2>
-                  <p className="card-subtitle">
-                    Select a scenario to see how Verity combines Ground-Truth Canary (pipeline health) and
-                    Peek Guard (decision safety) into one actionable verdict.
-                  </p>
+          {tab === "verdict" && (
+            <>
+              <section className="panel">
+                <div className="panel-head">
+                  <h2 className="panel-title">Scenario Preset</h2>
+                  <span className="mono" style={{ fontSize: 11, color: "var(--ink-muted)" }}>
+                    checkout-redesign
+                  </span>
                 </div>
-              </div>
-
-              <div className="grid-3">
-                {presets.map((p) => (
-                  <button
-                    key={p.id}
-                    type="button"
-                    className={`preset-btn ${selectedPresetId === p.id ? "selected" : ""}`}
-                    onClick={() => void handleSelectPreset(p)}
-                    disabled={verdictLoading}
-                  >
-                    <StatusBadge status={p.expected_verdict} />
-                    <div className="preset-title">{p.title}</div>
-                    <p className="preset-desc">{p.subtitle}</p>
-                  </button>
-                ))}
-              </div>
-            </section>
-
-            {verdict && (
-              <>
-                <section className={`verdict-banner status-${verdict.status}`}>
-                  <div style={{ display: "flex", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
-                    <StatusBadge status={verdict.status} label={`VERITY VERDICT · ${verdict.status}`} />
-                    <span className="mono" style={{ fontSize: 12, color: "var(--text-muted)" }}>
-                      mode:{" "}
-                      {verdict.mode === "live_flagsmith"
-                        ? "live_flagsmith"
-                        : "sandbox_simulation (offline)"}
-                    </span>
-                  </div>
-                  <h1 className="verdict-headline">{verdict.headline}</h1>
-                  <p className="verdict-explanation">{verdict.explanation}</p>
-                  <div className="verdict-rec">
-                    <strong>Recommendation:</strong> {verdict.recommendation}
-                  </div>
-                </section>
-
-                <div className="grid-2">
-                  <section className="card">
-                    <div className="card-header">
+                <div className="preset-list">
+                  {presets.map((p) => (
+                    <button
+                      key={p.id}
+                      type="button"
+                      className={`preset-row ${selectedPresetId === p.id ? "selected" : ""}`}
+                      onClick={() => void selectPreset(p)}
+                      disabled={verdictBusy}
+                    >
                       <div>
-                        <h3 className="card-title">Ground-Truth Canary · Pipeline Health</h3>
-                        <p className="card-subtitle">
-                          Feature <span className="mono">{verdict.canary.spec.feature_name}</span> · Event{" "}
-                          <span className="mono">&apos;{verdict.canary.spec.expected_event_name}&apos;</span>
-                        </p>
+                        <div className="preset-id mono">{p.id}</div>
+                        <div className="preset-sub">{p.subtitle}</div>
                       </div>
-                      <StatusBadge status={verdict.canary.status} />
+                      <Tag status={p.expected_verdict} />
+                    </button>
+                  ))}
+                </div>
+              </section>
+
+              {verdict && (
+                <>
+                  <section className={`verdict-box v-${verdict.status}`}>
+                    <div style={{ display: "flex", justifyContent: "space-between", gap: 8 }}>
+                      <Tag status={verdict.status} text={`VERDICT: ${verdict.status}`} />
+                      <span className="mono" style={{ fontSize: 11, color: "var(--ink-muted)" }}>
+                        target={verdict.mode}
+                      </span>
                     </div>
-                    <p style={{ margin: "0 0 12px", color: "var(--text-secondary)", fontSize: 13 }}>
-                      {verdict.canary.summary}
-                    </p>
-                    <table className="data-table tabular">
+                    <h1 className="verdict-title">{verdict.headline}</h1>
+                    <p className="verdict-body">{verdict.explanation}</p>
+                    <div className="verdict-next">
+                      <span className="mono" style={{ fontWeight: 600 }}>
+                        next:{" "}
+                      </span>
+                      {verdict.recommendation}
+                    </div>
+                  </section>
+
+                  <section className="panel">
+                    <div className="panel-head">
+                      <h2 className="panel-title">1. Ground-Truth Canary (Pipeline)</h2>
+                      <Tag status={verdict.canary.status} />
+                    </div>
+                    <table className="kv-table">
                       <thead>
                         <tr>
-                          <th>Metric</th>
-                          <th>Expected</th>
-                          <th>Observed</th>
+                          <th>signal</th>
+                          <th>expected</th>
+                          <th>observed</th>
                         </tr>
                       </thead>
-                      <tbody>
+                      <tbody className="mono">
                         <tr>
-                          <td>Total Exposures</td>
-                          <td className="mono">
-                            {Object.values(verdict.canary.expected_exposures).reduce((a, b) => a + b, 0)}
+                          <td>flag / event</td>
+                          <td>{verdict.canary.spec.feature_name}</td>
+                          <td>&apos;{verdict.canary.spec.expected_event_name}&apos;</td>
+                        </tr>
+                        <tr>
+                          <td>exposures</td>
+                          <td>
+                            {Object.values(verdict.canary.expected_exposures).reduce(
+                              (a, b) => a + b,
+                              0,
+                            )}
                           </td>
-                          <td className="mono">
-                            {Object.values(verdict.canary.observed_exposures).reduce((a, b) => a + b, 0)}
+                          <td>
+                            {Object.values(verdict.canary.observed_exposures).reduce(
+                              (a, b) => a + b,
+                              0,
+                            )}
                           </td>
                         </tr>
                         <tr>
-                          <td>Attributed Conversions</td>
-                          <td className="mono">
-                            {Object.values(verdict.canary.expected_conversions).reduce((a, b) => a + b, 0)}
+                          <td>attributed_conversions</td>
+                          <td>
+                            {Object.values(verdict.canary.expected_conversions).reduce(
+                              (a, b) => a + b,
+                              0,
+                            )}
                           </td>
-                          <td className="mono">
+                          <td>
                             {Object.values(verdict.canary.observed_attributed_conversions).reduce(
                               (a, b) => a + b,
                               0,
@@ -372,263 +355,236 @@ export default function App() {
                       </tbody>
                     </table>
                     {verdict.canary.discrepancies.map((d, i) => (
-                      <div key={i} className="discrepancy-box" style={{ marginTop: 12 }}>
-                        <strong>Root-cause diagnosis ({d.category}):</strong> {d.likely_cause}
+                      <div key={i} className="alert-err" style={{ marginTop: 10 }}>
+                        <strong className="mono">[{d.category}]</strong> {d.likely_cause}
                       </div>
                     ))}
                   </section>
 
-                  <section className="card">
-                    <div className="card-header">
-                      <div>
-                        <h3 className="card-title">Peek Guard · Decision Safety</h3>
-                        <p className="card-subtitle">
-                          Experiment <span className="mono">{verdict.peek_guard.experiment_name}</span>
-                        </p>
-                      </div>
-                      <StatusBadge status={verdict.peek_guard.status} />
+                  <section className="panel">
+                    <div className="panel-head">
+                      <h2 className="panel-title">2. Peek Guard (Decision Safety)</h2>
+                      <Tag status={verdict.peek_guard.status} />
                     </div>
-                    <p style={{ margin: "0 0 12px", color: "var(--text-secondary)", fontSize: 13 }}>
-                      {verdict.peek_guard.headline}
-                    </p>
-                    <table className="data-table tabular">
-                      <tbody>
+                    <table className="kv-table">
+                      <tbody className="mono">
                         <tr>
-                          <td>Conversion Rate (Control vs Redesign)</td>
-                          <td className="mono">
+                          <td>conversion_rate (control vs redesign)</td>
+                          <td>
                             {(verdict.peek_guard.control_rate * 100).toFixed(2)}% vs{" "}
                             {(verdict.peek_guard.treatment_rate * 100).toFixed(2)}%
                           </td>
                         </tr>
                         <tr>
-                          <td>Planned Sample Progress</td>
-                          <td className="mono">{verdict.peek_guard.sample_progress_pct.toFixed(1)}%</td>
+                          <td>sample_horizon_progress</td>
+                          <td>{verdict.peek_guard.sample_progress_pct.toFixed(1)}%</td>
                         </tr>
                         <tr>
-                          <td>Simulated Unadjusted Peek FP Risk</td>
-                          <td className="mono">
+                          <td>unadjusted_peek_aa_fp_risk</td>
+                          <td>
                             {(verdict.peek_guard.simulated_unadjusted_fp_rate * 100).toFixed(1)}%
                           </td>
                         </tr>
                         <tr>
-                          <td>Schedule-Safe Threshold (Bonferroni)</td>
-                          <td className="mono">p &lt; {verdict.peek_guard.bonferroni_alpha.toFixed(4)}</td>
+                          <td>bonferroni_threshold</td>
+                          <td>p &lt; {verdict.peek_guard.bonferroni_alpha.toFixed(4)}</td>
                         </tr>
                       </tbody>
                     </table>
                   </section>
-                </div>
 
-                <section className="card">
-                  <div className="card-header">
-                    <div>
-                      <h3 className="card-title">CLI Release Gate Equivalent</h3>
-                      <p className="card-subtitle">
-                        Run the exact same check in your terminal or CI pipeline (non-zero exit blocks unsafe
-                        releases; never modifies production flags).
-                      </p>
+                  <section className="panel">
+                    <div className="panel-head">
+                      <h2 className="panel-title">CLI Release Gate</h2>
+                      <button
+                        type="button"
+                        className="btn"
+                        onClick={() => copyCmd(gateCmd)}
+                      >
+                        {copied ? "copied" : "copy"}
+                      </button>
                     </div>
-                  </div>
-                  <pre className="code-block mono">
-                    {`verity gate ${verdict.experiment_name} --preset ${selectedPresetId}`}
-                  </pre>
-                </section>
-              </>
-            )}
-          </>
-        )}
-
-        {activeTab === "canary" && (
-          <>
-            <section className="card">
-              <div className="card-header">
-                <div>
-                  <h2 className="card-title">Demo Checkout Experiment & Fault-Injection Switches</h2>
-                  <p className="card-subtitle">
-                    Generate deterministic exposures and conversions for Version A vs Version B, inject real
-                    instrumentation bugs, and verify that Ground-Truth Canary diagnoses the root cause.
-                  </p>
-                </div>
-              </div>
-
-              <div className="grid-2" style={{ marginBottom: 18 }}>
-                <div className="checkout-mock">
-                  <div style={{ fontSize: 11.5, color: "var(--text-muted)", fontWeight: 600 }}>
-                    VARIANT KEY: <span className="mono">control</span>
-                  </div>
-                  <div style={{ fontWeight: 600, marginTop: 4 }}>Version A — Standard Multi-Step Checkout</div>
-                  <div style={{ fontSize: 12.5, color: "var(--text-secondary)", marginTop: 2 }}>
-                    Baseline conversion rate {(canarySpec.control_conversion_rate * 100).toFixed(0)}%
-                  </div>
-                  <span className="checkout-cta">Continue to Billing →</span>
-                </div>
-                <div className="checkout-mock">
-                  <div style={{ fontSize: 11.5, color: "var(--text-muted)", fontWeight: 600 }}>
-                    VARIANT KEY: <span className="mono">redesign</span>
-                  </div>
-                  <div style={{ fontWeight: 600, marginTop: 4 }}>Version B — One-Page Express Checkout</div>
-                  <div style={{ fontSize: 12.5, color: "var(--text-secondary)", marginTop: 2 }}>
-                    Simulated conversion rate {(canarySpec.treatment_conversion_rate * 100).toFixed(0)}%
-                  </div>
-                  <span className="checkout-cta">Complete Order · $49.00</span>
-                </div>
-              </div>
-
-              <div className="form-grid" style={{ marginBottom: 14 }}>
-                <div className="field" style={{ gridColumn: "span 2" }}>
-                  <label htmlFor="fault-select">Fault-Injection Switch</label>
-                  <select
-                    id="fault-select"
-                    value={canarySpec.fault_mode}
-                    onChange={(e) =>
-                      setCanarySpec({ ...canarySpec, fault_mode: e.target.value as FaultMode })
-                    }
-                  >
-                    {(Object.keys(FAULT_LABELS) as FaultMode[]).map((k) => (
-                      <option key={k} value={k}>
-                        {FAULT_LABELS[k].title}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-
-                <div className="field">
-                  <label htmlFor="mode-select">Execution Target</label>
-                  <select
-                    id="mode-select"
-                    value={canaryMode}
-                    onChange={(e) => setCanaryMode(e.target.value as ExecutionMode)}
-                  >
-                    <option value="sandbox_simulation">Sandbox Simulation (Offline)</option>
-                    <option value="live_flagsmith">Live Self-Hosted Flagsmith</option>
-                  </select>
-                </div>
-
-                <div className="field">
-                  <label htmlFor="exp-per-arm">Exposures / Variant</label>
-                  <input
-                    id="exp-per-arm"
-                    type="number"
-                    min={20}
-                    max={5000}
-                    value={canarySpec.exposures_per_variant}
-                    onChange={(e) =>
-                      setCanarySpec({
-                        ...canarySpec,
-                        exposures_per_variant: Number(e.target.value) || 250,
-                      })
-                    }
-                  />
-                </div>
-              </div>
-
-              <div className="notice-box" style={{ marginBottom: 14 }}>
-                {FAULT_LABELS[canarySpec.fault_mode].hint}
-              </div>
-
-              <button
-                type="button"
-                className="btn btn-primary"
-                onClick={() => void handleRunCanary()}
-                disabled={canaryLoading}
-              >
-                {canaryLoading ? "Running Canary..." : "Run Ground-Truth Canary"}
-              </button>
-            </section>
-
-            {canaryReport && (
-              <section className="card">
-                <div className="card-header">
-                  <div>
-                    <h3 className="card-title">Canary Verification Report</h3>
-                    <p className="card-subtitle">{canaryReport.summary}</p>
-                  </div>
-                  <StatusBadge status={canaryReport.status} />
-                </div>
-
-                {canaryReport.discrepancies.map((d, idx) => (
-                  <div key={idx} className="discrepancy-box" style={{ marginBottom: 14 }}>
-                    <div style={{ fontWeight: 600, marginBottom: 4 }}>
-                      Likely cause ({d.category}): {d.likely_cause}
+                    <div className="cmd-bar mono">
+                      <span>$ {gateCmd}</span>
                     </div>
-                    <div className="mono" style={{ fontSize: 12 }}>
-                      Expected: {d.expected} | Observed: {d.observed}
-                    </div>
-                  </div>
-                ))}
+                  </section>
+                </>
+              )}
+            </>
+          )}
 
-                {Object.keys(canaryReport.observed_exposures).length > 0 && (
-                  <table className="data-table tabular" style={{ marginBottom: 16 }}>
-                    <thead>
-                      <tr>
-                        <th>Variant</th>
-                        <th>Expected Exposures</th>
-                        <th>Observed Exposures</th>
-                        <th>Expected Conversions</th>
-                        <th>Observed Attributed Conversions</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {[canaryReport.spec.control_key, canaryReport.spec.treatment_key].map((vk) => (
-                        <tr key={vk}>
-                          <td className="mono">{vk}</td>
-                          <td className="mono">{canaryReport.expected_exposures[vk] ?? 0}</td>
-                          <td className="mono">{canaryReport.observed_exposures[vk] ?? 0}</td>
-                          <td className="mono">{canaryReport.expected_conversions[vk] ?? 0}</td>
-                          <td className="mono">
-                            {canaryReport.observed_attributed_conversions[vk] ?? 0}
-                          </td>
-                        </tr>
+          {tab === "canary" && (
+            <>
+              <section className="panel">
+                <div className="panel-head">
+                  <h2 className="panel-title">Synthetic Checkout Canary</h2>
+                  <span className="mono" style={{ fontSize: 11, color: "var(--ink-muted)" }}>
+                    control ({(canarySpec.control_conversion_rate * 100).toFixed(0)}%) vs redesign (
+                    {(canarySpec.treatment_conversion_rate * 100).toFixed(0)}%)
+                  </span>
+                </div>
+                <p className="section-note">
+                  Generates deterministic synthetic exposures and conversions, applies an optional
+                  fault-injection switch, and checks whether observed telemetry matches ground truth.
+                </p>
+
+                <div className="controls-grid-2">
+                  <div className="ctrl" style={{ gridColumn: "1 / -1" }}>
+                    <label htmlFor="fault-mode">--fault</label>
+                    <select
+                      id="fault-mode"
+                      value={canarySpec.fault_mode}
+                      onChange={(e) =>
+                        setCanarySpec({ ...canarySpec, fault_mode: e.target.value as FaultMode })
+                      }
+                    >
+                      {(Object.keys(FAULTS) as FaultMode[]).map((k) => (
+                        <option key={k} value={k}>
+                          {FAULTS[k].label}
+                        </option>
                       ))}
-                    </tbody>
-                  </table>
-                )}
+                    </select>
+                  </div>
+                  <div className="ctrl">
+                    <label htmlFor="exec-mode">--mode</label>
+                    <select
+                      id="exec-mode"
+                      value={canaryMode}
+                      onChange={(e) => setCanaryMode(e.target.value as ExecutionMode)}
+                    >
+                      <option value="sandbox_simulation">sandbox_simulation</option>
+                      <option value="live_flagsmith">live_flagsmith</option>
+                    </select>
+                  </div>
+                  <div className="ctrl">
+                    <label htmlFor="exp-arm">--exposures-per-arm</label>
+                    <input
+                      id="exp-arm"
+                      type="number"
+                      min={20}
+                      max={5000}
+                      value={canarySpec.exposures_per_variant}
+                      onChange={(e) =>
+                        setCanarySpec({
+                          ...canarySpec,
+                          exposures_per_variant: Number(e.target.value) || 250,
+                        })
+                      }
+                    />
+                  </div>
+                </div>
 
-                <div className="check-list">
-                  {canaryReport.checks.map((c) => (
-                    <div key={c.name} className="check-row">
-                      <div>
-                        <div className="check-name mono">{c.name}</div>
-                        <div className="check-summary">{c.summary}</div>
+                <div className="note-muted" style={{ marginBottom: 12 }}>
+                  {FAULTS[canarySpec.fault_mode].desc}
+                </div>
+
+                <button
+                  type="button"
+                  className="btn btn-dark"
+                  onClick={() => void triggerCanary()}
+                  disabled={canaryBusy}
+                >
+                  {canaryBusy ? "running..." : "$ verity canary run"}
+                </button>
+              </section>
+
+              {canaryReport && (
+                <section className="panel">
+                  <div className="panel-head">
+                    <h2 className="panel-title">Canary Output</h2>
+                    <Tag status={canaryReport.status} />
+                  </div>
+                  <p className="section-note">{canaryReport.summary}</p>
+
+                  {canaryReport.discrepancies.map((d, idx) => (
+                    <div key={idx} className="alert-err" style={{ marginBottom: 12 }}>
+                      <div className="mono" style={{ fontWeight: 600, marginBottom: 3 }}>
+                        [{d.category}]
                       </div>
-                      <StatusBadge status={c.status} />
+                      <div>{d.likely_cause}</div>
+                      <div className="mono" style={{ fontSize: 11.5, marginTop: 4 }}>
+                        expected: {d.expected} | observed: {d.observed}
+                      </div>
                     </div>
                   ))}
-                </div>
-              </section>
-            )}
-          </>
-        )}
 
-        {activeTab === "peek" && (
-          <>
-            <div className="grid-2">
-              <section className="card">
-                <div className="card-header">
-                  <div>
-                    <h2 className="card-title">Monte Carlo A/A Peeking Simulator</h2>
-                    <p className="card-subtitle">
-                      Both arms share the exact same true conversion rate (no real effect). Compare how often
-                      each stopping policy declares a false winner.
-                    </p>
+                  {Object.keys(canaryReport.observed_exposures).length > 0 && (
+                    <table className="kv-table" style={{ marginBottom: 12 }}>
+                      <thead>
+                        <tr>
+                          <th>variant</th>
+                          <th>exp_exposures</th>
+                          <th>obs_exposures</th>
+                          <th>exp_conversions</th>
+                          <th>obs_conversions</th>
+                        </tr>
+                      </thead>
+                      <tbody className="mono">
+                        {[canaryReport.spec.control_key, canaryReport.spec.treatment_key].map(
+                          (vk) => (
+                            <tr key={vk}>
+                              <td>{vk}</td>
+                              <td>{canaryReport.expected_exposures[vk] ?? 0}</td>
+                              <td>{canaryReport.observed_exposures[vk] ?? 0}</td>
+                              <td>{canaryReport.expected_conversions[vk] ?? 0}</td>
+                              <td>{canaryReport.observed_attributed_conversions[vk] ?? 0}</td>
+                            </tr>
+                          ),
+                        )}
+                      </tbody>
+                    </table>
+                  )}
+
+                  <div className="check-lines">
+                    {canaryReport.checks.map((c) => (
+                      <div key={c.name} className="check-line">
+                        <div>
+                          <div className="mono" style={{ fontWeight: 600, fontSize: 12 }}>
+                            {c.name}
+                          </div>
+                          <div style={{ color: "var(--ink-secondary)" }}>{c.summary}</div>
+                        </div>
+                        <Tag status={c.status} />
+                      </div>
+                    ))}
                   </div>
-                </div>
+                </section>
+              )}
+            </>
+          )}
 
-                <div className="form-grid" style={{ marginBottom: 14 }}>
-                  <div className="field">
-                    <label>Simulations</label>
+          {tab === "peek" && (
+            <>
+              <section className="panel">
+                <div className="panel-head">
+                  <h2 className="panel-title">Monte Carlo A/A Simulator (Offline)</h2>
+                  <span className="mono" style={{ fontSize: 11, color: "var(--ink-muted)" }}>
+                    p_control == p_treatment
+                  </span>
+                </div>
+                <p className="section-note">
+                  Simulates A/A experiments with zero true effect to measure how repeated looks at a
+                  fixed significance threshold inflate false positives.
+                </p>
+
+                <div className="controls-grid">
+                  <div className="ctrl">
+                    <label>--simulations</label>
                     <input
                       type="number"
                       min={200}
                       max={20000}
                       value={simConfig.simulations}
                       onChange={(e) =>
-                        setSimConfig({ ...simConfig, simulations: Number(e.target.value) || 2000 })
+                        setSimConfig({
+                          ...simConfig,
+                          simulations: Number(e.target.value) || 2000,
+                        })
                       }
                     />
                   </div>
-                  <div className="field">
-                    <label>True Baseline Rate (p)</label>
+                  <div className="ctrl">
+                    <label>--baseline-rate</label>
                     <input
                       type="number"
                       step="0.01"
@@ -636,24 +592,30 @@ export default function App() {
                       max={0.99}
                       value={simConfig.baseline_rate}
                       onChange={(e) =>
-                        setSimConfig({ ...simConfig, baseline_rate: Number(e.target.value) || 0.1 })
+                        setSimConfig({
+                          ...simConfig,
+                          baseline_rate: Number(e.target.value) || 0.1,
+                        })
                       }
                     />
                   </div>
-                  <div className="field">
-                    <label>Max N / Arm</label>
+                  <div className="ctrl">
+                    <label>--max-n-per-arm</label>
                     <input
                       type="number"
                       min={50}
                       max={50000}
                       value={simConfig.max_n_per_arm}
                       onChange={(e) =>
-                        setSimConfig({ ...simConfig, max_n_per_arm: Number(e.target.value) || 1000 })
+                        setSimConfig({
+                          ...simConfig,
+                          max_n_per_arm: Number(e.target.value) || 1000,
+                        })
                       }
                     />
                   </div>
-                  <div className="field">
-                    <label>Scheduled Looks</label>
+                  <div className="ctrl">
+                    <label>--looks</label>
                     <input
                       type="number"
                       min={1}
@@ -664,8 +626,8 @@ export default function App() {
                       }
                     />
                   </div>
-                  <div className="field">
-                    <label>Nominal Alpha (1-sided)</label>
+                  <div className="ctrl">
+                    <label>--alpha</label>
                     <input
                       type="number"
                       step="0.01"
@@ -677,8 +639,8 @@ export default function App() {
                       }
                     />
                   </div>
-                  <div className="field">
-                    <label>Random Seed</label>
+                  <div className="ctrl">
+                    <label>--seed</label>
                     <input
                       type="number"
                       value={simConfig.seed}
@@ -691,69 +653,59 @@ export default function App() {
 
                 <button
                   type="button"
-                  className="btn btn-primary"
-                  onClick={() => void handleRunSimulation()}
-                  disabled={simLoading}
+                  className="btn btn-dark"
+                  onClick={() => void triggerSim()}
+                  disabled={simBusy}
                 >
-                  {simLoading ? "Simulating..." : "Run A/A Simulation"}
+                  {simBusy ? "simulating..." : "$ verity peek simulate"}
                 </button>
 
                 {simResult && (
-                  <div style={{ marginTop: 18 }}>
+                  <div style={{ marginTop: 14 }}>
                     {[
-                      { p: simResult.fixed_horizon, color: "#10b981" },
-                      { p: simResult.repeated_peeking, color: "#ef4444" },
-                      { p: simResult.bonferroni_peeking, color: "#3b82f6" },
-                    ].map(({ p, color }) => {
+                      { p: simResult.fixed_horizon, warn: false },
+                      { p: simResult.repeated_peeking, warn: true },
+                      { p: simResult.bonferroni_peeking, warn: false },
+                    ].map(({ p, warn }) => {
                       const pct = p.empirical_false_positive_rate * 100;
                       return (
-                        <div key={p.key} className="policy-bar-row">
-                          <div style={{ display: "flex", justifyContent: "space-between", fontSize: 13 }}>
-                            <span style={{ fontWeight: 600 }}>{p.label}</span>
-                            <span className="mono">
+                        <div key={p.key} className="rate-row">
+                          <div style={{ display: "flex", justifyContent: "space-between", gap: 8 }}>
+                            <span style={{ fontWeight: 500, fontSize: 12.5 }}>{p.label}</span>
+                            <span className="mono" style={{ fontSize: 12 }}>
                               {pct.toFixed(2)}%{" "}
-                              <span style={{ color: "var(--text-muted)", fontSize: 11.5 }}>
+                              <span style={{ color: "var(--ink-muted)" }}>
                                 [{(p.wilson_95_ci.lower * 100).toFixed(2)}%,{" "}
                                 {(p.wilson_95_ci.upper * 100).toFixed(2)}%]
                               </span>
                             </span>
                           </div>
-                          <div className="policy-track">
+                          <div className="rate-track">
                             <div
-                              className="policy-fill"
-                              style={{
-                                width: `${Math.min(100, pct * 2.5)}%`,
-                                background: color,
-                              }}
+                              className={`rate-fill ${warn ? "warn" : ""}`}
+                              style={{ width: `${Math.min(100, pct * 2.5)}%` }}
                             />
                           </div>
                         </div>
                       );
                     })}
-
-                    <div className="notice-box" style={{ marginTop: 12 }}>
-                      <strong>Methodology note:</strong> Educational simulation of a classical one-sided
-                      two-proportion z-test (min expected cell count &ge; {simResult.min_expected_cell_count}).
-                      This does not reproduce or claim miscalibration of Flagsmith&apos;s Bayesian engine.
+                    <div className="note-muted" style={{ marginTop: 10 }}>
+                      Note: Frequentist 1-sided two-proportion z-test simulation (min expected cell
+                      count &ge; {simResult.min_expected_cell_count}). Does not reproduce or audit
+                      Flagsmith&apos;s Bayesian engine.
                     </div>
                   </div>
                 )}
               </section>
 
-              <section className="card">
-                <div className="card-header">
-                  <div>
-                    <h2 className="card-title">Experiment Decision-Safety Inspector</h2>
-                    <p className="card-subtitle">
-                      Check whether an observed experiment snapshot has reached its planned horizon and safe
-                      multiple-looks threshold.
-                    </p>
-                  </div>
+              <section className="panel">
+                <div className="panel-head">
+                  <h2 className="panel-title">Experiment Snapshot Inspector</h2>
+                  {decisionReport && <Tag status={decisionReport.status} />}
                 </div>
-
-                <div className="form-grid" style={{ marginBottom: 14 }}>
-                  <div className="field">
-                    <label>Control Visitors</label>
+                <div className="controls-grid">
+                  <div className="ctrl">
+                    <label>--control-visitors</label>
                     <input
                       type="number"
                       min={10}
@@ -766,8 +718,8 @@ export default function App() {
                       }
                     />
                   </div>
-                  <div className="field">
-                    <label>Control Conversions</label>
+                  <div className="ctrl">
+                    <label>--control-conversions</label>
                     <input
                       type="number"
                       min={0}
@@ -780,8 +732,8 @@ export default function App() {
                       }
                     />
                   </div>
-                  <div className="field">
-                    <label>Treatment Visitors</label>
+                  <div className="ctrl">
+                    <label>--treatment-visitors</label>
                     <input
                       type="number"
                       min={10}
@@ -794,8 +746,8 @@ export default function App() {
                       }
                     />
                   </div>
-                  <div className="field">
-                    <label>Treatment Conversions</label>
+                  <div className="ctrl">
+                    <label>--treatment-conversions</label>
                     <input
                       type="number"
                       min={0}
@@ -808,8 +760,8 @@ export default function App() {
                       }
                     />
                   </div>
-                  <div className="field">
-                    <label>Planned N / Arm</label>
+                  <div className="ctrl">
+                    <label>--planned-n-per-arm</label>
                     <input
                       type="number"
                       min={50}
@@ -822,8 +774,8 @@ export default function App() {
                       }
                     />
                   </div>
-                  <div className="field">
-                    <label>Dashboard Looks So Far</label>
+                  <div className="ctrl">
+                    <label>--looks</label>
                     <input
                       type="number"
                       min={1}
@@ -841,109 +793,94 @@ export default function App() {
 
                 <button
                   type="button"
-                  className="btn btn-primary"
-                  onClick={() => void handleAnalyzeDecision()}
-                  disabled={decisionLoading}
+                  className="btn btn-dark"
+                  onClick={() => void triggerDecision()}
+                  disabled={decisionBusy}
                 >
-                  {decisionLoading ? "Evaluating..." : "Evaluate Decision Safety"}
+                  {decisionBusy ? "evaluating..." : "$ verity peek analyze"}
                 </button>
 
                 {decisionReport && (
-                  <div style={{ marginTop: 18 }}>
-                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 8 }}>
-                      <strong style={{ fontSize: 14 }}>{decisionReport.headline}</strong>
-                      <StatusBadge status={decisionReport.status} />
+                  <div style={{ marginTop: 14 }}>
+                    <div className="verdict-next" style={{ marginBottom: 10 }}>
+                      <strong>{decisionReport.headline}</strong> — {decisionReport.recommendation}
                     </div>
-                    <div className="verdict-rec" style={{ marginBottom: 12 }}>
-                      {decisionReport.recommendation}
-                    </div>
-                    <div className="check-list">
+                    <div className="check-lines">
                       {decisionReport.checks.map((c) => (
-                        <div key={c.name} className="check-row">
+                        <div key={c.name} className="check-line">
                           <div>
-                            <div className="check-name mono">{c.name}</div>
-                            <div className="check-summary">{c.summary}</div>
+                            <div className="mono" style={{ fontWeight: 600, fontSize: 12 }}>
+                              {c.name}
+                            </div>
+                            <div style={{ color: "var(--ink-secondary)" }}>{c.summary}</div>
                           </div>
-                          <StatusBadge status={c.status} />
+                          <Tag status={c.status} />
                         </div>
                       ))}
                     </div>
                   </div>
                 )}
               </section>
-            </div>
-          </>
-        )}
+            </>
+          )}
 
-        {activeTab === "ci" && (
-          <>
-            <section className="card">
-              <div className="card-header">
-                <div>
-                  <h2 className="card-title">Self-Hosted Flagsmith Read-Only Connection</h2>
-                  <p className="card-subtitle">
-                    Verity connects to your self-hosted Flagsmith Management API using read-only GET requests
-                    and never alters production feature flags.
-                  </p>
+          {tab === "ci" && (
+            <>
+              <section className="panel">
+                <div className="panel-head">
+                  <h2 className="panel-title">Self-Hosted Flagsmith Health</h2>
+                  <div style={{ display: "flex", gap: 6 }}>
+                    <button
+                      type="button"
+                      className="btn"
+                      onClick={() => void triggerHealth(false)}
+                      disabled={healthBusy}
+                    >
+                      GET /health
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-dark"
+                      onClick={() => void triggerHealth(true)}
+                      disabled={healthBusy}
+                    >
+                      {healthBusy ? "checking..." : "GET /health?deep=true"}
+                    </button>
+                  </div>
                 </div>
-                <div style={{ display: "flex", gap: 8 }}>
-                  <button
-                    type="button"
-                    className="btn"
-                    onClick={() => void handleCheckHealth(false)}
-                    disabled={healthLoading}
-                  >
-                    Shallow Health
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-primary"
-                    onClick={() => void handleCheckHealth(true)}
-                    disabled={healthLoading}
-                  >
-                    {healthLoading ? "Checking..." : "Run Live Flagsmith Check"}
-                  </button>
-                </div>
-              </div>
 
-              {missingVars.length > 0 && (
-                <div className="notice-box" style={{ marginBottom: 14 }}>
-                  <strong>Unconfigured locally:</strong> Set{" "}
-                  <span className="mono">{missingVars.join(", ")}</span> in <span className="mono">.env</span>{" "}
-                  to connect to a running self-hosted Flagsmith server, or trigger{" "}
-                  <span className="mono">.github/workflows/flagsmith-live-smoke.yml</span> on GitHub Actions.
-                </div>
-              )}
+                {missingVars.length > 0 && (
+                  <div className="note-muted mono" style={{ marginBottom: 12 }}>
+                    missing env: {missingVars.join(", ")}
+                  </div>
+                )}
 
-              {healthReport && (
-                <div className="check-list">
-                  {healthReport.checks.map((c) => (
-                    <div key={c.name} className="check-row">
-                      <div>
-                        <div className="check-name mono">{c.name}</div>
-                        <div className="check-summary">{c.summary}</div>
+                {health && (
+                  <div className="check-lines">
+                    {health.checks.map((c) => (
+                      <div key={c.name} className="check-line">
+                        <div>
+                          <div className="mono" style={{ fontWeight: 600, fontSize: 12 }}>
+                            {c.name}
+                          </div>
+                          <div style={{ color: "var(--ink-secondary)" }}>{c.summary}</div>
+                        </div>
+                        <Tag status={c.status} />
                       </div>
-                      <StatusBadge status={c.status} />
-                    </div>
-                  ))}
-                </div>
-              )}
-            </section>
+                    ))}
+                  </div>
+                )}
+              </section>
 
-            <section className="card">
-              <div className="card-header">
-                <div>
-                  <h2 className="card-title">GitHub Actions Experiment Safety Gate</h2>
-                  <p className="card-subtitle">
-                    Block premature rollouts or broken telemetry pipelines automatically in CI while keeping
-                    humans in control of flag changes.
-                  </p>
+              <section className="panel">
+                <div className="panel-head">
+                  <h2 className="panel-title">GitHub Actions Experiment Gate</h2>
+                  <span className="mono" style={{ fontSize: 11, color: "var(--ink-muted)" }}>
+                    .github/workflows/verity-ci.yml
+                  </span>
                 </div>
-              </div>
-              <pre className="code-block mono">{`name: Experiment Safety Check
-on:
-  pull_request:
-  workflow_dispatch:
+                <pre className="code-pre mono">{`name: Experiment Safety Check
+on: [pull_request, workflow_dispatch]
 
 jobs:
   verity-gate:
@@ -954,16 +891,17 @@ jobs:
         with:
           python-version: "3.11"
       - run: pip install -e "./backend"
-      - name: Enforce Canary + Peek Guard before rollout
-        run: verity gate checkout-redesign --preset cleared_rollout_green`}</pre>
-            </section>
-          </>
-        )}
-      </main>
+      - run: verity gate checkout-redesign --preset cleared_rollout_green`}</pre>
+              </section>
+            </>
+          )}
+        </main>
 
-      <footer className="footer">
-        Verity v0.1.0 · Open-source experimentation reliability layer for self-hosted Flagsmith · MIT License
-      </footer>
+        <footer className="footer mono">
+          <span>verity · mit license</span>
+          <span>read-only flagsmith experimentation checks</span>
+        </footer>
+      </div>
     </div>
   );
 }
