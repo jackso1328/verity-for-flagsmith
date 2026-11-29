@@ -11,6 +11,10 @@ def clean_env(monkeypatch: pytest.MonkeyPatch) -> None:
     for name in list(os.environ):
         if name.startswith("VERITY_"):
             monkeypatch.delenv(name)
+    # Disable Rich/Typer ANSI colour escape codes in CI runners (e.g. GitHub Actions xterm).
+    monkeypatch.setenv("NO_COLOR", "1")
+    monkeypatch.setenv("TERM", "dumb")
+    monkeypatch.delenv("FORCE_COLOR", raising=False)
 
 
 @pytest.fixture

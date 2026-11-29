@@ -1,6 +1,8 @@
 name: Flagsmith Live Integration Smoke
 
 on:
+  push:
+    branches: [main]
   workflow_dispatch:
 
 permissions:
