@@ -16,8 +16,14 @@ interface LiveCiPageProps {
 export function LiveCiPage({ session, experimentData }: LiveCiPageProps) {
   const apiUrl = session.api_url ?? "http://localhost:8000";
   const scheme = session.auth_scheme ?? "Api-Key";
+  const expId = experimentData?.experiment_id ?? session.selected_experiment_id ?? 1;
   const expSlug = experimentData?.name ?? "checkout_redesign";
   const featSlug = experimentData?.feature_name ?? "checkout_design_canary";
+  const metricFlag =
+    experimentData?.selected_metric_id !== null &&
+      experimentData?.selected_metric_id !== undefined
+      ? ` --metric-id ${experimentData.selected_metric_id}`
+      : "";
 
   return (
     <>
@@ -25,16 +31,16 @@ export function LiveCiPage({ session, experimentData }: LiveCiPageProps) {
         eyebrow={
           <>
             <GitPullRequest size={14} />
-            <span>Live Flagsmith · CI Integration</span>
+            <span>Live Flagsmith · CI Release Gate</span>
           </>
         }
         title="Flagsmith CI"
-        subtitle="Enforce read-only Flagsmith connectivity and experiment readiness gates in pull requests for your connected workspace."
+        subtitle="Enforce fail-closed Flagsmith experiment verification in pull requests without modifying production feature flags."
       />
 
       <SectionCard
         title="Selected Flagsmith CI context"
-        description="Commands below are tailored to your currently connected Flagsmith URL, authentication scheme, and selected experiment."
+        description="Commands below use your connected Flagsmith URL, authentication scheme, and selected experiment ID."
       >
         <div className="kv-grid">
           <div className="kv-item">
@@ -47,17 +53,17 @@ export function LiveCiPage({ session, experimentData }: LiveCiPageProps) {
             <span className="kv-value">
               {session.selected_environment_name ?? "Set in CI secrets"}
             </span>
-            <span className="kv-sub">
-              Secret key never exposed in browser
-            </span>
+            <span className="kv-sub">Secret key never exposed in browser</span>
           </div>
           <div className="kv-item">
             <span className="kv-label">Selected experiment</span>
-            <span className="kv-value mono">{expSlug}</span>
+            <span className="kv-value mono">
+              {expSlug} (#{expId})
+            </span>
             <span className="kv-sub">
-              {experimentData
-                ? `Experiment #${experimentData.experiment_id} (${experimentData.status})`
-                : "Default identifier"}
+              {experimentData?.selected_metric
+                ? `Metric: ${experimentData.selected_metric.metric_name}`
+                : "Default metric"}
             </span>
           </div>
         </div>
@@ -65,7 +71,7 @@ export function LiveCiPage({ session, experimentData }: LiveCiPageProps) {
 
       <SectionCard
         title="CLI & GitHub Actions integration snippets"
-        description="Store API credentials as encrypted CI repository secrets—never commit keys into source control."
+        description="Store API credentials as encrypted CI repository secrets. Missing or unverified evidence always fails closed with exit code 3 (UNKNOWN)."
       >
         <div style={{ display: "flex", flexDirection: "column", gap: 18 }}>
           <CodeSnippet
@@ -77,26 +83,29 @@ VERITY_FLAGSMITH_ENVIRONMENT_KEY=<your-flagsmith-environment-api-key>`}
           />
 
           <CodeSnippet
-            title="CLI verification & non-production Canary commands"
-            code={`# 1. Validate required environment variables
+            title="Live Flagsmith CLI commands"
+            code={`# 1. Validate required environment variables (secrets redacted)
 verity config validate
 
-# 2. Run read-only liveness, warehouse, and experiment checks against ${apiUrl}
+# 2. Check Flagsmith liveness, warehouse status, and experiment readability
 verity check flagsmith
 
-# 3. Run synthetic Canary check (non-production testing environment only)
-verity canary run --mode live_flagsmith --feature-name ${featSlug} --expected-event purchase`}
+# 3. Gate live Flagsmith experiment #${expId} (Mode 2 read-only evidence + Peek Guard policy)
+verity check experiment --experiment-id ${expId}${metricFlag} --planned-n-per-arm 2500 --looks 5
+
+# 4. Opt-in synthetic Canary (dedicated non-production test environment ONLY)
+verity canary run --mode live_flagsmith --confirm-non-production --environment-name Canary-Test --feature-name ${featSlug} --expected-event purchase`}
           />
 
           <CodeSnippet
-            title="GitHub Actions workflow (.github/workflows/flagsmith-experiment-gate.yml)"
+            title="GitHub Actions pull-request gate (.github/workflows/flagsmith-experiment-gate.yml)"
             code={`name: Flagsmith Experiment Safety Gate
 on:
   pull_request:
   workflow_dispatch:
 
 jobs:
-  verity-check:
+  verity-experiment-gate:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -104,20 +113,20 @@ jobs:
         with:
           python-version: "3.11"
       - run: pip install -e "./backend"
-      - name: Verify live self-hosted Flagsmith integration
+      - name: Verify live Flagsmith experiment #${expId} readiness
         env:
           VERITY_FLAGSMITH_API_URL: \${{ secrets.VERITY_FLAGSMITH_API_URL }}
           VERITY_FLAGSMITH_AUTH_SCHEME: ${scheme}
           VERITY_FLAGSMITH_ADMIN_API_KEY: \${{ secrets.VERITY_FLAGSMITH_ADMIN_API_KEY }}
           VERITY_FLAGSMITH_ENVIRONMENT_KEY: \${{ secrets.VERITY_FLAGSMITH_ENVIRONMENT_KEY }}
-        run: verity check flagsmith`}
+        run: verity check experiment --experiment-id ${expId}${metricFlag} --planned-n-per-arm 2500 --looks 5`}
           />
         </div>
       </SectionCard>
 
       <SectionCard
-        title="Deterministic CLI exit codes"
-        description="Automated pipelines use process exit codes to block unsafe rollouts while keeping flag mutations strictly human-controlled."
+        title="Fail-closed CLI exit-code contract"
+        description="Automated pipelines use deterministic exit codes so missing, partial, or broken evidence blocks unsafe rollouts."
       >
         <div className="data-table-wrap">
           <table className="data-table">
@@ -134,7 +143,10 @@ jobs:
                   <StatusBadge status="GREEN" label="GREEN" size="sm" />
                 </td>
                 <td className="mono">0</td>
-                <td>All required Flagsmith checks passed with live evidence.</td>
+                <td>
+                  All required live pipeline and Peek Guard stopping checks
+                  passed with verified evidence.
+                </td>
               </tr>
               <tr>
                 <td>
@@ -142,8 +154,8 @@ jobs:
                 </td>
                 <td className="mono">1</td>
                 <td>
-                  Warning or incomplete evidence (for example no warehouse
-                  enabled yet, or premature sample horizon).
+                  Partial verification, unverified variant attribution, or
+                  incomplete sample horizon (blocks by default).
                 </td>
               </tr>
               <tr>
@@ -162,8 +174,8 @@ jobs:
                 </td>
                 <td className="mono">3</td>
                 <td>
-                  Missing configuration or unverified data source (fails
-                  closed).
+                  Missing configuration, uncomputed results, unsupported metric
+                  type, or unconfigured stopping policy (fails closed).
                 </td>
               </tr>
             </tbody>

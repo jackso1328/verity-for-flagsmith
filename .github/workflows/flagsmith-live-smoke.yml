@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   live-flagsmith-smoke:
-    name: Self-Hosted Flagsmith + Verity Read-Only Check
+    name: Self-Hosted Flagsmith End-to-End Experiment & Verity Verification
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:
@@ -122,7 +122,7 @@ jobs:
             echo "FLAGSMITH_IMAGE_DIGEST=${FLAGSMITH_IMAGE_ID}"
           } >> "${GITHUB_ENV}"
 
-      - name: Bootstrap disposable Flagsmith admin, environment, and warehouse
+      - name: Bootstrap disposable Flagsmith org, environments, warehouse, feature, metrics, and experiment
         id: flagsmith_bootstrap
         run: |
           python3 - <<'PY'
@@ -130,6 +130,7 @@ jobs:
           import os
           import secrets
           import sys
+          import time
           import urllib.error
           import urllib.request
 
@@ -153,12 +154,13 @@ jobs:
               print(f"::error::{msg}", file=sys.stderr, flush=True)
               sys.exit(1)
 
-          def request_json(
+          def request_api(
               method: str,
               path: str,
               payload: dict[str, object] | None = None,
               token: str | None = None,
-          ) -> tuple[int, dict[str, object]]:
+              env_key_header: str | None = None,
+          ) -> tuple[int, dict[str, object] | None]:
               url = f"{base_url}{path}"
               headers = {"Accept": "application/json"}
               data = None
@@ -167,41 +169,41 @@ jobs:
                   headers["Content-Type"] = "application/json"
               if token is not None:
                   headers["Authorization"] = f"Token {token}"
+              if env_key_header is not None:
+                  headers["X-Environment-Key"] = env_key_header
               req = urllib.request.Request(url, data=data, headers=headers, method=method)
               try:
-                  with urllib.request.urlopen(req, timeout=20) as resp:
+                  with urllib.request.urlopen(req, timeout=25) as resp:
                       raw = resp.read().decode("utf-8", errors="replace")
                       status = resp.status
               except urllib.error.HTTPError as exc:
-                  err_body = exc.read().decode("utf-8", errors="replace")[:400]
+                  err_body = exc.read().decode("utf-8", errors="replace")[:500]
                   fail(f"{method} {path}", f"HTTP {exc.code} — {err_body}")
               except Exception as exc:  # noqa: BLE001
                   fail(f"{method} {path}", f"{type(exc).__name__}: {exc}")
 
+              if not raw.strip():
+                  return status, None
               try:
                   parsed = json.loads(raw)
               except ValueError:
-                  fail(f"{method} {path}", f"Expected JSON object, got non-JSON (HTTP {status})")
+                  fail(f"{method} {path}", f"Expected JSON, got non-JSON (HTTP {status})")
               if not isinstance(parsed, dict):
                   fail(f"{method} {path}", f"Expected JSON object, got {type(parsed).__name__}")
               return status, parsed
 
           # 1. Check /version/
-          _, version_data = request_json("GET", "/version/")
+          _, version_data = request_api("GET", "/version/")
+          assert version_data is not None
           sh_data = version_data.get("self_hosted_data")
           has_users = sh_data.get("has_users") if isinstance(sh_data, dict) else None
           exp_enabled = version_data.get("experimentation_enabled")
-          print(
-              f"/version/ check: has_users={has_users}, experimentation_enabled={exp_enabled}",
-              flush=True,
-          )
-          if has_users is not False:
-              fail("GET /version/", f"Expected self_hosted_data.has_users == False, got {has_users!r}")
-          if exp_enabled is not True:
-              fail("GET /version/", f"Expected experimentation_enabled == True, got {exp_enabled!r}")
+          print(f"/version/: has_users={has_users}, experimentation_enabled={exp_enabled}", flush=True)
+          if has_users is not False or exp_enabled is not True:
+              fail("GET /version/", f"Unexpected version payload: {version_data}")
 
-          # 2. Create disposable superuser via POST /api/v1/auth/users/
-          _, user_resp = request_json(
+          # 2. Create disposable superuser
+          _, user_resp = request_api(
               "POST",
               "/api/v1/auth/users/",
               payload={
@@ -213,85 +215,291 @@ jobs:
                   "superuser": True,
               },
           )
-          user_token = user_resp.get("key")
-          if not isinstance(user_token, str) or not user_token:
-              fail(
-                  "POST /api/v1/auth/users/",
-                  f"Response did not include string 'key' (keys: {sorted(user_resp.keys())})",
-              )
+          assert user_resp is not None
+          user_token = str(user_resp.get("key") or "")
+          if not user_token:
+              fail("POST /api/v1/auth/users/", "Missing token key")
           known_secrets.append(user_token)
           print(f"::add-mask::{user_token}", flush=True)
 
-          # 3. Create organisation via POST /api/v1/organisations/
-          _, org_resp = request_json(
-              "POST",
-              "/api/v1/organisations/",
-              payload={"name": "Verity Disposable CI Org"},
-              token=user_token,
+          # 3. Create organisation & project
+          _, org_resp = request_api(
+              "POST", "/api/v1/organisations/", {"name": "Verity Disposable CI Org"}, token=user_token
           )
-          org_id = org_resp.get("id")
-          if not isinstance(org_id, int):
-              fail("POST /api/v1/organisations/", "Response missing integer 'id'")
+          assert org_resp is not None and isinstance(org_resp.get("id"), int)
+          org_id: int = org_resp["id"]  # type: ignore[assignment]
 
-          # 4. Create project via POST /api/v1/projects/
-          _, proj_resp = request_json(
+          _, proj_resp = request_api(
               "POST",
               "/api/v1/projects/",
-              payload={"name": "Verity Disposable CI Project", "organisation": org_id},
+              {"name": "Verity Disposable CI Project", "organisation": org_id},
               token=user_token,
           )
-          proj_id = proj_resp.get("id")
-          if not isinstance(proj_id, int):
-              fail("POST /api/v1/projects/", "Response missing integer 'id'")
+          assert proj_resp is not None and isinstance(proj_resp.get("id"), int)
+          proj_id: int = proj_resp["id"]  # type: ignore[assignment]
 
-          # 5. Create Development environment via POST /api/v1/environments/
-          _, env_resp = request_json(
-              "POST",
-              "/api/v1/environments/",
-              payload={"name": "Development", "project": proj_id},
-              token=user_token,
-          )
-          env_api_key = env_resp.get("api_key")
-          if not isinstance(env_api_key, str) or not env_api_key:
-              fail(
-                  "POST /api/v1/environments/",
-                  f"Response missing string 'api_key' (keys: {sorted(env_resp.keys())})",
+          # 4. Create Development, Canary-Test, and Production environments
+          envs: dict[str, tuple[int, str]] = {}
+          for env_name in ("Development", "Canary-Test", "Production"):
+              _, e_resp = request_api(
+                  "POST",
+                  "/api/v1/environments/",
+                  {"name": env_name, "project": proj_id},
+                  token=user_token,
               )
-          known_secrets.append(env_api_key)
-          print(f"::add-mask::{env_api_key}", flush=True)
+              assert e_resp is not None
+              eid = e_resp.get("id")
+              ekey = e_resp.get("api_key")
+              if not isinstance(eid, int) or not isinstance(ekey, str) or not ekey:
+                  fail(f"POST /api/v1/environments/ ({env_name})", "Missing id or api_key")
+              known_secrets.append(ekey)
+              print(f"::add-mask::{ekey}", flush=True)
+              envs[env_name] = (eid, ekey)
 
-          # 6. Enable Flagsmith-database warehouse (evaluation option)
-          _, wh_resp = request_json(
+          dev_env_id, dev_env_key = envs["Development"]
+          canary_env_id, canary_env_key = envs["Canary-Test"]
+          prod_env_id, _ = envs["Production"]
+
+          # 5. Connect Flagsmith-database Postgres warehouse on Development & Canary-Test
+          for label, ekey in (("Development", dev_env_key), ("Canary-Test", canary_env_key)):
+              _, wh_resp = request_api(
+                  "POST",
+                  f"/api/v1/environments/{ekey}/warehouse-connections/",
+                  {"warehouse_type": "postgres", "config": {"source": "flagsmith_database"}},
+                  token=user_token,
+              )
+              assert wh_resp is not None
+              if wh_resp.get("status") != "connected":
+                  fail(f"POST warehouse-connections/ ({label})", f"status={wh_resp.get('status')!r}")
+
+          # 6. Create real multivariate feature flag + keyed variation option ('redesign')
+          _, feat_resp = request_api(
               "POST",
-              f"/api/v1/environments/{env_api_key}/warehouse-connections/",
-              payload={
-                  "warehouse_type": "postgres",
-                  "config": {"source": "flagsmith_database"},
+              f"/api/v1/projects/{proj_id}/features/",
+              {
+                  "name": "checkout_flow",
+                  "type": "MULTIVARIATE",
+                  "initial_value": "v1",
+                  "default_enabled": True,
               },
               token=user_token,
           )
-          wh_status = wh_resp.get("status")
-          wh_detail = wh_resp.get("status_detail")
-          print(f"Warehouse connection created with status={wh_status!r}", flush=True)
-          if wh_status != "connected":
-              fail(
-                  "POST warehouse-connections/",
-                  f"Expected status 'connected', got {wh_status!r} (detail={wh_detail!r})",
-              )
+          assert feat_resp is not None and isinstance(feat_resp.get("id"), int)
+          feat_id: int = feat_resp["id"]  # type: ignore[assignment]
 
-          # 7. Create organisation Master API key with admin permissions
-          _, mk_resp = request_json(
+          _, mv_resp = request_api(
               "POST",
-              f"/api/v1/organisations/{org_id}/master-api-keys/",
-              payload={"name": "Verity Read-Only CI Smoke", "is_admin": True},
+              f"/api/v1/projects/{proj_id}/features/{feat_id}/mv-options/",
+              {
+                  "feature": feat_id,
+                  "type": "unicode",
+                  "string_value": "v2",
+                  "default_percentage_allocation": 50,
+                  "key": "redesign",
+              },
               token=user_token,
           )
-          master_key = mk_resp.get("key")
-          if not isinstance(master_key, str) or not master_key:
-              fail(
-                  "POST master-api-keys/",
-                  f"Response missing one-time string 'key' (keys: {sorted(mk_resp.keys())})",
+          assert mv_resp is not None and isinstance(mv_resp.get("id"), int)
+          mv_opt_id: int = mv_resp["id"]  # type: ignore[assignment]
+
+          # 7. Create two real experiment metrics: one 'occurrence' and one 'sum' (revenue)
+          _, occ_metric = request_api(
+              "POST",
+              f"/api/v1/environments/{dev_env_key}/experiment-metrics/",
+              {
+                  "name": "Purchase Conversion",
+                  "description": "Binary checkout conversion",
+                  "aggregation": "occurrence",
+                  "direction": "up",
+                  "definition": {"version": 1, "event": "purchase"},
+              },
+              token=user_token,
+          )
+          assert occ_metric is not None and isinstance(occ_metric.get("id"), int)
+          occ_metric_id: int = occ_metric["id"]  # type: ignore[assignment]
+
+          _, rev_metric = request_api(
+              "POST",
+              f"/api/v1/environments/{dev_env_key}/experiment-metrics/",
+              {
+                  "name": "Order Revenue",
+                  "description": "Total order revenue",
+                  "aggregation": "sum",
+                  "direction": "up",
+                  "definition": {"version": 1, "event": "purchase_revenue"},
+              },
+              token=user_token,
+          )
+          assert rev_metric is not None and isinstance(rev_metric.get("id"), int)
+          rev_metric_id: int = rev_metric["id"]  # type: ignore[assignment]
+
+          # 8. Create and start real Flagsmith experiment 'checkout_redesign'
+          _, exp_resp = request_api(
+              "POST",
+              f"/api/v1/environments/{dev_env_key}/experiments/",
+              {
+                  "feature": feat_id,
+                  "name": "checkout_redesign",
+                  "hypothesis": "Express checkout increases purchase conversion rate",
+                  "metrics": [
+                      {"metric": occ_metric_id, "expected_direction": "increase"},
+                      {"metric": rev_metric_id, "expected_direction": "increase"},
+                  ],
+                  "experiment_rollout": {
+                      "enabled": True,
+                      "rollout_percentage": 100.0,
+                      "feature_state_value": {"type": "string", "value": "v1"},
+                      "multivariate_feature_state_values": [
+                          {"multivariate_feature_option": mv_opt_id, "percentage_allocation": 50.0}
+                      ],
+                  },
+              },
+              token=user_token,
+          )
+          assert exp_resp is not None and isinstance(exp_resp.get("id"), int)
+          exp_id: int = exp_resp["id"]  # type: ignore[assignment]
+
+          _, start_resp = request_api(
+              "POST",
+              f"/api/v1/environments/{dev_env_key}/experiments/{exp_id}/start/",
+              {},
+              token=user_token,
+          )
+          assert start_resp is not None and start_resp.get("status") == "running"
+
+          # Wait 2s so all SDK event timestamps fall strictly after experiment.started_at
+          time.sleep(2.0)
+          now_ms = int(time.time() * 1000)
+
+          # 9. Submit real SDK exposure & conversion events to /api/v1/events/
+          # Control: 80 exposed, 10 purchase conversions + revenue 25.0 each (sum = 250.0)
+          # Redesign: 80 exposed, 24 purchase conversions + revenue 25.0 each (sum = 600.0)
+          sdk_events: list[dict[str, object]] = []
+          for idx in range(80):
+              cid = f"ci_ctrl_user_{idx:03d}"
+              sdk_events.append(
+                  {
+                      "event": "$flag_exposure",
+                      "feature_name": "checkout_flow",
+                      "identifier": cid,
+                      "value": "control",
+                      "timestamp": now_ms + idx * 2,
+                  }
               )
+              if idx < 10:
+                  sdk_events.append(
+                      {
+                          "event": "purchase",
+                          "identifier": cid,
+                          "timestamp": now_ms + idx * 2 + 1,
+                      }
+                  )
+                  sdk_events.append(
+                      {
+                          "event": "purchase_revenue",
+                          "identifier": cid,
+                          "value": 25.0,
+                          "timestamp": now_ms + idx * 2 + 1,
+                      }
+                  )
+
+          for idx in range(80):
+              tid = f"ci_trt_user_{idx:03d}"
+              sdk_events.append(
+                  {
+                      "event": "$flag_exposure",
+                      "feature_name": "checkout_flow",
+                      "identifier": tid,
+                      "value": "redesign",
+                      "timestamp": now_ms + 200 + idx * 2,
+                  }
+              )
+              if idx < 24:
+                  sdk_events.append(
+                      {
+                          "event": "purchase",
+                          "identifier": tid,
+                          "timestamp": now_ms + 200 + idx * 2 + 1,
+                      }
+                  )
+                  sdk_events.append(
+                      {
+                          "event": "purchase_revenue",
+                          "identifier": tid,
+                          "value": 25.0,
+                          "timestamp": now_ms + 200 + idx * 2 + 1,
+                      }
+                  )
+
+          ev_status, ev_resp = request_api(
+              "POST",
+              "/api/v1/events/",
+              {"events": sdk_events},
+              env_key_header=dev_env_key,
+          )
+          assert ev_status == 202 and ev_resp is not None
+          if ev_resp.get("accepted") != len(sdk_events) or ev_resp.get("rejected") != []:
+              fail("POST /api/v1/events/", f"Unexpected event ingest result: {ev_resp}")
+
+          # Wait 1.5s so window_end (timezone.now()) in Flagsmith task processor > max event timestamp
+          time.sleep(1.5)
+
+          # 10. Trigger Flagsmith exposures & results refreshes and poll until computed by task-processor
+          r1_status, _ = request_api(
+              "POST",
+              f"/api/v1/environments/{dev_env_key}/experiments/{exp_id}/exposures/refresh/",
+              {},
+              token=user_token,
+          )
+          r2_status, _ = request_api(
+              "POST",
+              f"/api/v1/environments/{dev_env_key}/experiments/{exp_id}/results/refresh/",
+              {},
+              token=user_token,
+          )
+          assert r1_status == 202 and r2_status == 202
+
+          computed_ok = False
+          for _ in range(45):
+              _, exp_check = request_api(
+                  "GET",
+                  f"/api/v1/environments/{dev_env_key}/experiments/{exp_id}/exposures/",
+                  token=user_token,
+              )
+              _, res_check = request_api(
+                  "GET",
+                  f"/api/v1/environments/{dev_env_key}/experiments/{exp_id}/results/",
+                  token=user_token,
+              )
+              exp_inner = exp_check.get("exposures") if isinstance(exp_check, dict) else None
+              res_inner = res_check.get("results") if isinstance(res_check, dict) else None
+              if (
+                  isinstance(exp_inner, dict)
+                  and exp_inner.get("payload") is not None
+                  and isinstance(res_inner, dict)
+                  and res_inner.get("payload") is not None
+              ):
+                  computed_ok = True
+                  break
+              time.sleep(2.0)
+
+          if not computed_ok:
+              fail(
+                  "Task-processor results computation",
+                  "Timed out waiting for Flagsmith task-processor to compute exposures & results.",
+              )
+
+          # 11. Create organisation Master API key (read-only credential used by Verity)
+          _, mk_resp = request_api(
+              "POST",
+              f"/api/v1/organisations/{org_id}/master-api-keys/",
+              {"name": "Verity Read-Only CI Smoke", "is_admin": True},
+              token=user_token,
+          )
+          assert mk_resp is not None
+          master_key = str(mk_resp.get("key") or "")
+          if not master_key:
+              fail("POST master-api-keys/", "Missing key")
           known_secrets.append(master_key)
           print(f"::add-mask::{master_key}", flush=True)
 
@@ -299,149 +507,229 @@ jobs:
               env_file.write(f"VERITY_FLAGSMITH_API_URL={base_url}\n")
               env_file.write(f"VERITY_FLAGSMITH_ADMIN_API_KEY={master_key}\n")
               env_file.write("VERITY_FLAGSMITH_AUTH_SCHEME=Api-Key\n")
-              env_file.write(f"VERITY_FLAGSMITH_ENVIRONMENT_KEY={env_api_key}\n")
+              env_file.write(f"VERITY_FLAGSMITH_ENVIRONMENT_KEY={dev_env_key}\n")
+              env_file.write(f"SMOKE_DEV_ENV_ID={dev_env_id}\n")
+              env_file.write(f"SMOKE_CANARY_ENV_ID={canary_env_id}\n")
+              env_file.write(f"SMOKE_PROD_ENV_ID={prod_env_id}\n")
+              env_file.write(f"SMOKE_EXPERIMENT_ID={exp_id}\n")
+              env_file.write(f"SMOKE_OCC_METRIC_ID={occ_metric_id}\n")
+              env_file.write(f"SMOKE_REV_METRIC_ID={rev_metric_id}\n")
               env_file.write("FLAGSMITH_BOOTSTRAP_OK=true\n")
-              env_file.write(f"FLAGSMITH_WAREHOUSE_BOOTSTRAP_STATUS={wh_status}\n")
 
-          print("Disposable Flagsmith bootstrap succeeded (all secrets masked).", flush=True)
+          print(
+              f"Bootstrap & live Flagsmith computation succeeded: exp_id={exp_id}, "
+              f"occ_metric={occ_metric_id}, rev_metric={rev_metric_id} (all secrets masked).",
+              flush=True,
+          )
           PY
 
-      - name: Install Verity and run live read-only checks
+      - name: Install Verity and run end-to-end live CLI and API assertions
         id: verity_live
         run: |
           set -euo pipefail
           python -m pip install --upgrade pip
           python -m pip install -e "./backend"
 
-          echo "=== verity config validate ==="
+          echo "=== 1. verity config validate ==="
           verity config validate
 
-          echo "=== verity check flagsmith ==="
+          echo "=== 2. verity check flagsmith (baseline read-only check) ==="
           CHECK_OUTPUT_FILE="$(mktemp)"
           set +e
           verity check flagsmith > "${CHECK_OUTPUT_FILE}" 2>&1
           CHECK_EXIT=$?
           set -e
-
           cat "${CHECK_OUTPUT_FILE}"
-          echo "verity check flagsmith exit code: ${CHECK_EXIT}"
-
-          # Expected exit code is 3 (UNKNOWN) because canary_pipeline is unimplemented.
           if [[ "${CHECK_EXIT}" -ne 3 ]]; then
-            echo "::error::Expected 'verity check flagsmith' exit code 3 (UNKNOWN while Canary is unimplemented), got ${CHECK_EXIT}."
-            rm -f "${CHECK_OUTPUT_FILE}"
+            echo "::error::Expected 'verity check flagsmith' exit code 3, got ${CHECK_EXIT}."
             exit 1
           fi
 
-          # Validate each individual check outcome from the live Flagsmith call.
-          python - "${CHECK_OUTPUT_FILE}" <<'PY'
-          from pathlib import Path
-          import re
-          import sys
+          echo "=== 3. verity check experiment (fail-closed without stopping policy -> exit 3) ==="
+          set +e
+          verity check experiment --experiment-id "${SMOKE_EXPERIMENT_ID}"
+          NO_POLICY_EXIT=$?
+          set -e
+          if [[ "${NO_POLICY_EXIT}" -ne 3 ]]; then
+            echo "::error::Expected fail-closed exit 3 when stopping policy is omitted, got ${NO_POLICY_EXIT}."
+            exit 1
+          fi
 
-          text = Path(sys.argv[1]).read_text(encoding="utf-8")
-          statuses: dict[str, str] = {}
-          for line in text.splitlines():
-              m = re.match(r"^\[([A-Z]+)\s*\]\s+([a-z0-9_]+):\s+(.*)$", line)
-              if m:
-                  statuses[m.group(2)] = m.group(1)
+          echo "=== 4. verity check experiment (unsupported sum/revenue metric -> exit 3) ==="
+          set +e
+          verity check experiment \
+            --experiment-id "${SMOKE_EXPERIMENT_ID}" \
+            --metric-id "${SMOKE_REV_METRIC_ID}" \
+            --planned-n-per-arm 80 \
+            --looks 2
+          UNSUPP_EXIT=$?
+          set -e
+          if [[ "${UNSUPP_EXIT}" -ne 3 ]]; then
+            echo "::error::Expected fail-closed exit 3 for non-occurrence sum metric, got ${UNSUPP_EXIT}."
+            exit 1
+          fi
 
-          expected_exact = {
-              "flagsmith_configuration": {"GREEN"},
-              "flagsmith_api": {"GREEN"},
-              "warehouse_connection": {"GREEN"},
-              "experiments_readable": {"YELLOW", "GREEN"},
-              "canary_pipeline": {"UNKNOWN"},
-          }
-          errors: list[str] = []
-          for name, allowed in expected_exact.items():
-              actual = statuses.get(name)
-              if actual not in allowed:
-                  errors.append(f"{name}: expected {sorted(allowed)}, got {actual!r}")
+          echo "=== 5. verity check experiment (validated occurrence metric + satisfied policy -> exit 0 GREEN) ==="
+          verity check experiment \
+            --experiment-id "${SMOKE_EXPERIMENT_ID}" \
+            --metric-id "${SMOKE_OCC_METRIC_ID}" \
+            --planned-n-per-arm 80 \
+            --looks 2
 
-          if "Overall: UNKNOWN" not in text:
-              errors.append("Overall report was not UNKNOWN")
-
-          if errors:
-              for err in errors:
-                  print(f"::error::Live Verity check mismatch — {err}", file=sys.stderr)
-              sys.exit(1)
-
-          with open(
-              Path(sys.argv[1]).parent / "verity_check_statuses.env",
-              "w",
-              encoding="utf-8",
-          ) as f:
-              for k, v in statuses.items():
-                  f.write(f"CHECK_{k.upper()}={v}\n")
-              f.write("VERITY_LIVE_SMOKE_OK=true\n")
-          PY
-
-          cat "$(dirname "${CHECK_OUTPUT_FILE}")/verity_check_statuses.env" >> "${GITHUB_ENV}"
-          rm -f "${CHECK_OUTPUT_FILE}" "$(dirname "${CHECK_OUTPUT_FILE}")/verity_check_statuses.env"
-
-          echo "=== Verify Live Workspace API (/api/v1/live/connect & /overview) against live Flagsmith ==="
+          echo "=== 6. Full Live Workspace API end-to-end verification against real Flagsmith ==="
           python - <<'PY'
           import os
           import sys
           from fastapi.testclient import TestClient
           from verity.api import create_app
 
-          client = TestClient(create_app())
-          conn = client.post("/api/v1/live/connect", json={"use_server_env": True})
-          if conn.status_code != 200:
-              print(f"::error::/api/v1/live/connect failed with HTTP {conn.status_code}", file=sys.stderr)
-              sys.exit(1)
-          body = conn.json()
-          raw_env_secret = os.environ.get("VERITY_FLAGSMITH_ENVIRONMENT_KEY", "")
-          raw_admin_secret = os.environ.get("VERITY_FLAGSMITH_ADMIN_API_KEY", "")
-          if (raw_env_secret and raw_env_secret in conn.text) or (raw_admin_secret and raw_admin_secret in conn.text):
-              print("::error::Live session response leaked a raw Flagsmith secret!", file=sys.stderr)
-              sys.exit(1)
-          if not body.get("connected"):
-              print(f"::error::Expected connected=True, got {body.get('connected')!r}", file=sys.stderr)
-              sys.exit(1)
-          if len(body.get("organisations", [])) < 1 or len(body.get("projects", [])) < 1 or len(body.get("environments", [])) < 1:
-              print(f"::error::Expected >=1 discovered org, project, and environment against live Flagsmith", file=sys.stderr)
-              sys.exit(1)
+          dev_env_id = int(os.environ["SMOKE_DEV_ENV_ID"])
+          canary_env_id = int(os.environ["SMOKE_CANARY_ENV_ID"])
+          prod_env_id = int(os.environ["SMOKE_PROD_ENV_ID"])
+          exp_id = int(os.environ["SMOKE_EXPERIMENT_ID"])
+          occ_mid = int(os.environ["SMOKE_OCC_METRIC_ID"])
+          rev_mid = int(os.environ["SMOKE_REV_METRIC_ID"])
+          raw_env_secret = os.environ["VERITY_FLAGSMITH_ENVIRONMENT_KEY"]
+          raw_admin_secret = os.environ["VERITY_FLAGSMITH_ADMIN_API_KEY"]
 
-          ov = client.get("/api/v1/live/overview")
-          if ov.status_code != 200:
-              print(f"::error::/api/v1/live/overview failed with HTTP {ov.status_code}", file=sys.stderr)
-              sys.exit(1)
-          print(
-              f"Live Workspace API verified: connected={body['connected']}, "
-              f"orgs={len(body['organisations'])}, projects={len(body['projects'])}, "
-              f"envs={len(body['environments'])}, warehouses={len(body['warehouses'])}",
-              flush=True,
+          def assert_true(cond: bool, msg: str) -> None:
+              if not cond:
+                  print(f"::error::Live E2E assertion failed: {msg}", file=sys.stderr)
+                  sys.exit(1)
+
+          client = TestClient(create_app())
+
+          # A. Connect and discover org, project, and all 3 environments without secret leakage
+          conn = client.post("/api/v1/live/connect", json={"use_server_env": True})
+          assert_true(conn.status_code == 200, f"/connect HTTP {conn.status_code}")
+          assert_true(
+              raw_env_secret not in conn.text and raw_admin_secret not in conn.text,
+              "Secret leaked in /connect response",
           )
+          c_body = conn.json()
+          assert_true(c_body["connected"] is True, "Expected connected=True")
+          assert_true(len(c_body["organisations"]) == 1, f"orgs={len(c_body['organisations'])}")
+          assert_true(len(c_body["projects"]) == 1, f"projects={len(c_body['projects'])}")
+          assert_true(len(c_body["environments"]) == 3, f"envs={len(c_body['environments'])}")
+
+          # B. Select Development + experiment; inspect occurrence metric vs sum metric
+          sel = client.post(
+              "/api/v1/live/select",
+              json={"environment_id": dev_env_id, "experiment_id": exp_id, "metric_id": occ_mid},
+          )
+          assert_true(sel.status_code == 200, f"/select HTTP {sel.status_code}")
+          assert_true(len(sel.json()["experiments"]) == 1, "Expected 1 discovered experiment")
+
+          exp_occ = client.get(f"/api/v1/live/experiments/{exp_id}?metric_id={occ_mid}").json()
+          assert_true(exp_occ["results_accessible"] is True, "Expected results_accessible=True")
+          assert_true(exp_occ["can_populate_peek_guard"] is True, "Expected occurrence compatible")
+          assert_true(exp_occ["mapped_control_visitors"] == 80, f"ctrl_n={exp_occ['mapped_control_visitors']}")
+          assert_true(exp_occ["mapped_control_conversions"] == 10, f"ctrl_c={exp_occ['mapped_control_conversions']}")
+          assert_true(exp_occ["mapped_treatment_visitors"] == 80, f"trt_n={exp_occ['mapped_treatment_visitors']}")
+          assert_true(exp_occ["mapped_treatment_conversions"] == 24, f"trt_c={exp_occ['mapped_treatment_conversions']}")
+          assert_true(exp_occ["excluded_quarantined_identities"] == 0, "Expected 0 quarantined")
+          assert_true(exp_occ["selected_metric"]["event_name"] == "purchase", "Expected event='purchase'")
+
+          exp_rev = client.get(f"/api/v1/live/experiments/{exp_id}?metric_id={rev_mid}").json()
+          assert_true(exp_rev["can_populate_peek_guard"] is False, "Sum metric must be incompatible")
+          assert_true(
+              exp_rev["selected_metric"]["compatibility_status"] == "unsupported_aggregation",
+              "Expected unsupported_aggregation for Order Revenue",
+          )
+
+          # C. Missing evidence MUST NOT produce GREEN before Canary/Peek Guard run
+          ov_before = client.get("/api/v1/live/overview").json()
+          assert_true(
+              ov_before["overall_status"] == "UNKNOWN",
+              f"Expected UNKNOWN before verification, got {ov_before['overall_status']}",
+          )
+
+          # D. Run Mode 2 observational evidence + Live Peek Guard -> Overview becomes GREEN
+          m2 = client.post("/api/v1/live/canary/inspect")
+          assert_true(m2.status_code == 200 and m2.json()["status"] == "GREEN", f"Mode 2={m2.json()}")
+
+          pg = client.post(
+              "/api/v1/live/peek/evaluate",
+              json={"planned_n_per_arm": 80, "looks_performed": 2, "simulations": 500},
+          )
+          assert_true(pg.status_code == 200 and pg.json()["status"] == "GREEN", f"Peek={pg.json()}")
+
+          ov_green = client.get("/api/v1/live/overview").json()
+          assert_true(
+              ov_green["overall_status"] == "GREEN",
+              f"Expected persisted GREEN overview, got {ov_green['overall_status']}",
+          )
+
+          # E. Switch to Canary-Test environment -> prior records become STALE, Overview reverts to UNKNOWN
+          client.post("/api/v1/live/select", json={"environment_id": canary_env_id})
+          ov_after_switch = client.get("/api/v1/live/overview").json()
+          assert_true(
+              ov_after_switch["overall_status"] == "UNKNOWN",
+              "Switching environment must invalidate prior GREEN overview",
+          )
+          assert_true(
+              all(r["stale"] is True for r in ov_after_switch["verification_records"]),
+              "Prior verification records must be marked stale=True",
+          )
+
+          # F. Execute Mode 1 Synthetic Canary in Canary-Test -> ingestion & warehouse events pass,
+          # but unverified attribution MUST stay YELLOW (never GREEN!)
+          can_run = client.post(
+              "/api/v1/live/canary/run",
+              json={
+                  "spec": {
+                      "experiment_name": "ci-canary",
+                      "feature_name": "checkout_flow",
+                      "expected_event_name": "purchase",
+                      "control_key": "control",
+                      "treatment_key": "redesign",
+                      "exposures_per_variant": 15,
+                  },
+                  "confirm_synthetic_ingestion": True,
+                  "confirm_non_production_target": True,
+              },
+          )
+          assert_true(can_run.status_code == 200, f"Mode 1 Canary HTTP {can_run.status_code}")
+          can_body = can_run.json()
+          assert_true(
+              can_body["status"] == "YELLOW",
+              f"Unverified attribution must be YELLOW, got {can_body['status']}",
+          )
+          assert_true(
+              can_body["summary"] == "Event ingestion verified; variant-level attribution not verified.",
+              f"Unexpected Canary summary: {can_body['summary']}",
+          )
+          assert_true("purchase" in can_body["observed_event_names"], "Expected 'purchase' in warehouse")
+
+          # G. Switch to Production -> Mode 1 Synthetic Canary MUST be blocked (HTTP 400)!
+          client.post("/api/v1/live/select", json={"environment_id": prod_env_id})
+          prod_try = client.post(
+              "/api/v1/live/canary/run",
+              json={"confirm_synthetic_ingestion": True, "confirm_non_production_target": True},
+          )
+          assert_true(prod_try.status_code == 400, f"Expected 400 on Production, got {prod_try.status_code}")
+
+          print("All 7 end-to-end live Flagsmith integration assertions passed!", flush=True)
           PY
+
+          echo "VERITY_LIVE_SMOKE_OK=true" >> "${GITHUB_ENV}"
+          rm -f "${CHECK_OUTPUT_FILE}"
 
       - name: Write GitHub Actions Job Summary
         if: always()
         run: |
           {
-            echo "## Verity — Self-Hosted Flagsmith Live Smoke Summary"
+            echo "## Verity — Self-Hosted Flagsmith End-to-End Live Verification Summary"
             echo ""
-            echo "| Stage / Check | Outcome |"
-            echo "|---|---|"
-            echo "| Runner Docker & Compose | \`${DOCKER_OK:-false}\` (${DOCKER_VER:-n/a}; ${COMPOSE_VER:-n/a}) |"
-            echo "| Upstream Flagsmith \`main\` SHA | \`${UPSTREAM_FLAGSMITH_SHA:-not-resolved}\` |"
-            echo "| Flagsmith image digest | \`${FLAGSMITH_IMAGE_DIGEST:-not-pulled}\` |"
-            echo "| Flagsmith started & migrated | \`${FLAGSMITH_STARTED:-false}\` |"
-            echo "| Disposable bootstrap succeeded | \`${FLAGSMITH_BOOTSTRAP_OK:-false}\` |"
-            echo "| \`flagsmith_configuration\` | \`${CHECK_FLAGSMITH_CONFIGURATION:-NOT_RUN}\` |"
-            echo "| \`flagsmith_api\` (live \`/health\`) | \`${CHECK_FLAGSMITH_API:-NOT_RUN}\` |"
-            echo "| \`warehouse_connection\` (Flagsmith DB, eval only) | \`${CHECK_WAREHOUSE_CONNECTION:-NOT_RUN}\` |"
-            echo "| \`experiments_readable\` (empty list = YELLOW) | \`${CHECK_EXPERIMENTS_READABLE:-NOT_RUN}\` |"
-            echo "| \`canary_pipeline\` | \`${CHECK_CANARY_PIPELINE:-UNKNOWN}\` (unimplemented) |"
-            echo "| Live smoke assertions passed | \`${VERITY_LIVE_SMOKE_OK:-false}\` |"
-            echo ""
-            echo "### Why overall Verity status remains \`UNKNOWN\`"
-            echo "Verity requires \`canary_pipeline\` (synthetic end-to-end event verification) before"
-            echo "reporting an overall \`GREEN\` status. Because Canary is intentionally not implemented"
-            echo "in this phase, \`verity check flagsmith\` honestly reports \`Overall: UNKNOWN\` (exit code \`3\`)"
-            echo "even when live Flagsmith connectivity, warehouse status, and experiment reads succeed."
+            echo "| Capability / Stage | Exercised Against Real Flagsmith | Outcome |"
+            echo "|---|---|---|"
+            echo "| Runner Docker & Compose | Yes (${DOCKER_VER:-n/a}; ${COMPOSE_VER:-n/a}) | \`${DOCKER_OK:-false}\` |"
+            echo "| Upstream Flagsmith \`main\` SHA | \`${UPSTREAM_FLAGSMITH_SHA:-not-resolved}\` | \`${FLAGSMITH_STARTED:-false}\` |"
+            echo "| Flagsmith image digest | \`${FLAGSMITH_IMAGE_DIGEST:-not-pulled}\` | Verified |"
+            echo "| Real org, project, 3 envs & Postgres warehouse | Yes | \`${FLAGSMITH_BOOTSTRAP_OK:-false}\` |"
+            echo "| Real multivariate flag, metrics (\`occurrence\` + \`sum\`), running experiment, SDK events & task-processor compute | Yes | \`${FLAGSMITH_BOOTSTRAP_OK:-false}\` |"
+            echo "| Live discovery, metric validation, Mode 2 evidence, Peek Guard, stale invalidation, Mode 1 Canary (\`YELLOW\`), & Production block | Yes | \`${VERITY_LIVE_SMOKE_OK:-false}\` |"
+            echo "| External ClickHouse / Snowflake / BigQuery / Databricks warehouses | Not exercised in CI (uses Flagsmith-database Postgres option) | Documented limitation |"
           } >> "${GITHUB_STEP_SUMMARY}"
 
       - name: Tear down disposable Flagsmith containers and volumes

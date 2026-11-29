@@ -9,7 +9,9 @@ from pydantic import ValidationError
 from verity.integrations.flagsmith.errors import FlagsmithParseError
 from verity.integrations.flagsmith.models import (
     EnvironmentInfo,
+    EnvironmentMetricDefinition,
     ExperimentSummary,
+    ExposuresEnvelope,
     OrganisationInfo,
     ProjectInfo,
     RedactedEnvironmentInfo,
@@ -54,14 +56,7 @@ def parse_environments(payload: Any) -> list[EnvironmentInfo]:
 def redact_environment(env: EnvironmentInfo) -> RedactedEnvironmentInfo:
     """Strip the secret ``api_key`` before returning environment metadata to clients."""
     tail = env.api_key[-4:] if len(env.api_key) >= 4 else "****"
-    lowered = env.name.strip().lower()
-    is_prod = any(
-        lowered == kw
-        or lowered.startswith(f"{kw} ")
-        or lowered.startswith(f"{kw}-")
-        or lowered.endswith(f"-{kw}")
-        for kw in _PROD_KEYWORDS
-    )
+    is_prod = is_production_like_name(env.name)
     return RedactedEnvironmentInfo(
         id=env.id,
         name=env.name,
@@ -73,8 +68,12 @@ def redact_environment(env: EnvironmentInfo) -> RedactedEnvironmentInfo:
 
 def is_production_like_name(name: str) -> bool:
     lowered = name.strip().lower()
+    tokens = lowered.replace("_", "-").replace("/", "-").split("-")
+    space_tokens = lowered.split()
+    all_tokens = set(tokens) | set(space_tokens)
     return any(
         lowered == kw
+        or kw in all_tokens
         or lowered.startswith(f"{kw} ")
         or lowered.startswith(f"{kw}-")
         or lowered.endswith(f"-{kw}")
@@ -94,6 +93,35 @@ def parse_warehouse_connections(payload: Any) -> list[WarehouseConnectionInfo]:
         ) from exc
 
 
+def parse_environment_metrics(payload: Any) -> list[EnvironmentMetricDefinition]:
+    """Parse ``GET /api/v1/environments/<key>/experiment-metrics/`` items."""
+    raw_items = _items(payload, "experiment metrics")
+    parsed: list[EnvironmentMetricDefinition] = []
+    for item in raw_items:
+        if not isinstance(item, dict):
+            raise FlagsmithParseError("Invalid experiment metric entry (expected object)")
+        definition = item.get("definition")
+        event_name: str | None = None
+        if isinstance(definition, dict):
+            raw_ev = definition.get("event")
+            if isinstance(raw_ev, str) and raw_ev.strip():
+                event_name = raw_ev
+        try:
+            parsed.append(
+                EnvironmentMetricDefinition(
+                    id=item["id"],
+                    name=item.get("name", ""),
+                    description=item.get("description") or "",
+                    aggregation=item.get("aggregation") or "",
+                    direction=item.get("direction") or "",
+                    event_name=event_name,
+                )
+            )
+        except (KeyError, ValidationError) as exc:
+            raise FlagsmithParseError(f"Invalid experiment metric definition: {exc}") from exc
+    return parsed
+
+
 def parse_experiments(payload: Any) -> list[ExperimentSummary]:
     try:
         return [ExperimentSummary.model_validate(item) for item in _items(payload, "experiments")]
@@ -109,6 +137,54 @@ def parse_experiment_detail(payload: Any) -> ExperimentSummary:
     except ValidationError as exc:
         raise FlagsmithParseError(
             f"Invalid experiment detail: {exc.error_count()} error(s)"
+        ) from exc
+
+
+def parse_exposures(payload: Any) -> ExposuresEnvelope:
+    """Parse ``GET /api/v1/environments/<key>/experiments/<id>/exposures/``."""
+    if not isinstance(payload, dict):
+        raise FlagsmithParseError("Unexpected exposures response shape")
+    inner: Any = (
+        payload["exposures"]
+        if "exposures" in payload
+        and (payload["exposures"] is None or isinstance(payload["exposures"], dict))
+        else payload
+    )
+    if inner is None:
+        return ExposuresEnvelope(has_payload=False)
+    if not isinstance(inner, dict):
+        raise FlagsmithParseError("Unexpected exposures inner shape")
+
+    raw_payload = inner.get("payload")
+    excluded: int | None = None
+    totals: dict[str, int] = {}
+    has_payload = isinstance(raw_payload, dict)
+
+    if isinstance(raw_payload, dict):
+        raw_excl = raw_payload.get("excluded_identities")
+        if isinstance(raw_excl, int) and not isinstance(raw_excl, bool):
+            excluded = raw_excl
+        ts = raw_payload.get("timeseries")
+        if isinstance(ts, dict) and isinstance(ts.get("points"), list):
+            for pt in ts["points"]:
+                if isinstance(pt, dict) and isinstance(pt.get("new_identities"), dict):
+                    for v_key, count in pt["new_identities"].items():
+                        if isinstance(count, int) and not isinstance(count, bool):
+                            totals[str(v_key)] = totals.get(str(v_key), 0) + count
+
+    try:
+        return ExposuresEnvelope(
+            as_of=inner.get("as_of"),
+            last_error_at=inner.get("last_error_at"),
+            refresh_requested_at=inner.get("refresh_requested_at"),
+            is_final=bool(inner.get("is_final", False)),
+            excluded_identities=excluded,
+            exposures_by_variant=totals,
+            has_payload=has_payload,
+        )
+    except ValidationError as exc:
+        raise FlagsmithParseError(
+            f"Invalid exposures envelope: {exc.error_count()} error(s)"
         ) from exc
 
 

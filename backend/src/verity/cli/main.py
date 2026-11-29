@@ -12,11 +12,19 @@ from verity.canary import (
     CanarySpec,
     ExecutionMode,
     FaultMode,
+    inspect_real_experiment_evidence,
     run_live_canary,
     run_sandbox_canary,
 )
 from verity.config import Settings, load_settings
 from verity.integrations.flagsmith.checks import run_flagsmith_checks
+from verity.integrations.flagsmith.client import FlagsmithClient
+from verity.integrations.flagsmith.discovery import inspect_live_experiment
+from verity.integrations.flagsmith.errors import FlagsmithError
+from verity.integrations.flagsmith.parsing import (
+    is_production_like_name,
+    parse_warehouse_connections,
+)
 from verity.models import VerificationReport, VerificationStatus
 from verity.peek_guard import (
     ExperimentDecisionInput,
@@ -24,9 +32,15 @@ from verity.peek_guard import (
     PeekSimulationConfig,
     PeekSimulationResult,
     evaluate_experiment_decision,
+    evaluate_live_peek_guard,
     run_peek_simulation,
 )
-from verity.verdict import SCENARIO_PRESETS, VerityVerdictReport, evaluate_verity_verdict
+from verity.verdict import (
+    SCENARIO_PRESETS,
+    VerityVerdictReport,
+    combine_verdict,
+    evaluate_verity_verdict,
+)
 
 app = typer.Typer(
     help="Verity: check whether your Flagsmith experiment measurements can be trusted.",
@@ -111,6 +125,119 @@ def check_flagsmith() -> None:
     raise typer.Exit(code=EXIT_CODES[report.status])
 
 
+@check_app.command("experiment")
+def check_experiment(
+    experiment_id: int = typer.Option(..., "--experiment-id", help="Flagsmith experiment ID."),
+    metric_id: int | None = typer.Option(
+        None, "--metric-id", help="Optional Flagsmith metric ID to evaluate."
+    ),
+    planned_n_per_arm: int | None = typer.Option(
+        None, "--planned-n-per-arm", help="User-supplied planned visitors per arm."
+    ),
+    looks: int | None = typer.Option(None, "--looks", help="User-supplied planned interim looks."),
+    fail_on_yellow: bool = typer.Option(
+        True,
+        "--fail-on-yellow/--allow-yellow",
+        help="Exit non-zero when verdict is YELLOW.",
+    ),
+    json_output: bool = typer.Option(False, "--json", help="Emit JSON report."),
+) -> None:
+    """Evaluate a live Flagsmith experiment (read-only Mode 2 evidence + Peek Guard)."""
+    settings = _load_or_exit()
+    missing = settings.missing_for_flagsmith()
+    if missing:
+        typer.echo(
+            "Flagsmith configuration incomplete (missing: " + ", ".join(missing) + ").",
+            err=True,
+        )
+        raise typer.Exit(code=3)
+
+    assert settings.flagsmith_api_url is not None
+    assert settings.flagsmith_admin_api_key is not None
+    assert settings.flagsmith_environment_key is not None
+    env_key = settings.flagsmith_environment_key.get_secret_value()
+
+    try:
+        with FlagsmithClient(
+            settings.flagsmith_api_url,
+            settings.flagsmith_admin_api_key,
+            auth_scheme=settings.flagsmith_auth_scheme,
+            timeout=settings.flagsmith_request_timeout_seconds,
+        ) as client:
+            wh_items = client.get_paginated_list(
+                f"/api/v1/environments/{env_key}/warehouse-connections/",
+                what="warehouse connections",
+            )
+            warehouses = parse_warehouse_connections(wh_items)
+            wh_id = warehouses[0].id if warehouses else None
+            exp_view = inspect_live_experiment(
+                client,
+                env_key,
+                experiment_id,
+                selected_metric_id=metric_id,
+                warehouse_connection_id=wh_id,
+            )
+    except FlagsmithError as exc:
+        typer.echo(f"Live Flagsmith experiment check failed: {exc}", err=True)
+        raise typer.Exit(code=3) from exc
+
+    obs_canary = inspect_real_experiment_evidence(exp_view, warehouses)
+    if not exp_view.results_accessible or (
+        exp_view.selected_metric is None or not exp_view.selected_metric.peek_guard_compatible
+    ):
+        reason = (
+            exp_view.results_unavailable_reason
+            if not exp_view.results_accessible
+            else (
+                exp_view.selected_metric.compatibility_explanation
+                if exp_view.selected_metric is not None
+                else "No compatible occurrence metric attached."
+            )
+        ) or "Experiment results unavailable."
+        from verity.models import CheckResult
+
+        peek_rep = PeekDecisionReport(
+            experiment_name=exp_view.name,
+            status=VerificationStatus.UNKNOWN,
+            headline="UNVERIFIED — Compatible occurrence results unavailable",
+            recommendation=reason,
+            control_rate=0.0,
+            treatment_rate=0.0,
+            relative_lift_pct=None,
+            sample_progress_pct=None,
+            srm_p_value=exp_view.srm_p_value,
+            observed_one_sided_p_value=None,
+            bonferroni_alpha=None,
+            simulated_unadjusted_fp_rate=None,
+            simulated_fixed_horizon_fp_rate=None,
+            checks=[
+                CheckResult(
+                    name="peek_live_results_compatibility",
+                    status=VerificationStatus.UNKNOWN,
+                    summary=reason,
+                )
+            ],
+        )
+    else:
+        peek_rep = evaluate_live_peek_guard(
+            exp_view,
+            planned_n_per_arm=planned_n_per_arm,
+            looks_performed=looks,
+        )
+
+    combined = combine_verdict(obs_canary, peek_rep)
+    if json_output:
+        typer.echo(combined.model_dump_json(indent=2))
+    else:
+        _echo_verdict_report(combined)
+
+    if combined.status is VerificationStatus.GREEN:
+        raise typer.Exit(code=0)
+    if combined.status is VerificationStatus.YELLOW and not fail_on_yellow:
+        raise typer.Exit(code=0)
+    raise typer.Exit(code=EXIT_CODES[combined.status])
+
+
 @canary_app.command("run")
 def canary_run(
     mode: Annotated[
@@ -136,6 +263,14 @@ def canary_run(
     feature_name: str = typer.Option(
         "checkout_design_canary", "--feature-name", help="Multivariate Canary flag name."
     ),
+    environment_name: str | None = typer.Option(
+        None, "--environment-name", help="Target Flagsmith environment label (blocked if prod)."
+    ),
+    confirm_non_production: bool = typer.Option(
+        False,
+        "--confirm-non-production",
+        help="Required confirmation before sending synthetic events in live_flagsmith mode.",
+    ),
     seed: int = typer.Option(42, "--seed", help="Random seed for deterministic generation."),
     json_output: bool = typer.Option(False, "--json", help="Emit JSON report."),
 ) -> None:
@@ -154,7 +289,23 @@ def canary_run(
 
     if mode is ExecutionMode.LIVE_FLAGSMITH:
         settings = _load_or_exit()
-        report = run_live_canary(settings, spec)
+        if not settings.missing_for_flagsmith():
+            if environment_name and is_production_like_name(environment_name):
+                typer.echo(
+                    f"Safety block: refusing to send synthetic Canary events to "
+                    f"production-like environment '{environment_name}'.",
+                    err=True,
+                )
+                raise typer.Exit(code=2)
+            if not confirm_non_production:
+                typer.echo(
+                    "Live Canary writes synthetic events to /api/v1/events/. Pass "
+                    "--confirm-non-production after verifying your target environment is "
+                    "a dedicated non-production test environment.",
+                    err=True,
+                )
+                raise typer.Exit(code=2)
+        report = run_live_canary(settings, spec, environment_name=environment_name)
     else:
         report = run_sandbox_canary(spec)
 
@@ -343,18 +494,24 @@ def _echo_peek_decision(report: PeekDecisionReport) -> None:
         f"Conversion rate : Control {report.control_rate * 100:.2f}% vs "
         f"Treatment {report.treatment_rate * 100:.2f}%"
     )
-    typer.echo(f"Sample progress : {report.sample_progress_pct:.1f}% of planned horizon")
-    typer.echo(
-        f"Unadjusted peek : ~{report.simulated_unadjusted_fp_rate * 100:.1f}% "
-        "simulated A/A false-positive risk"
-    )
+    if report.sample_progress_pct is not None:
+        typer.echo(f"Sample progress : {report.sample_progress_pct:.1f}% of planned horizon")
+    else:
+        typer.echo("Sample progress : UNKNOWN (no planned sample horizon configured)")
+    if report.simulated_unadjusted_fp_rate is not None:
+        typer.echo(
+            f"Unadjusted peek : ~{report.simulated_unadjusted_fp_rate * 100:.1f}% "
+            "simulated A/A policy false-positive risk"
+        )
     typer.echo(f"Recommendation  : {report.recommendation}")
 
 
 def _echo_verdict_report(report: VerityVerdictReport) -> None:
     mode_label = (
-        "LIVE SELF-HOSTED FLAGSMITH"
+        "LIVE SELF-HOSTED FLAGSMITH (SYNTHETIC)"
         if report.mode is ExecutionMode.LIVE_FLAGSMITH
+        else "LIVE SELF-HOSTED FLAGSMITH (OBSERVATIONAL)"
+        if report.mode is ExecutionMode.OBSERVATIONAL_EVIDENCE
         else "SANDBOX DEMO MODE (OFFLINE)"
     )
     typer.echo(f"VERITY EXPERIMENT GATE — {report.experiment_name} [{mode_label}]")

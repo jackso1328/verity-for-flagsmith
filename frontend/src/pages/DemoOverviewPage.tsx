@@ -207,8 +207,13 @@ export function DemoOverviewPage({
 
             <MetricCard
               label="Sample-ratio balance"
-              value={`p = ${verdict.peek_guard.srm_p_value.toFixed(3)}`}
+              value={
+                verdict.peek_guard.srm_p_value !== null
+                  ? `p = ${verdict.peek_guard.srm_p_value.toFixed(3)}`
+                  : "UNKNOWN"
+              }
               caption={
+                verdict.peek_guard.srm_p_value !== null &&
                 verdict.peek_guard.srm_p_value < 0.001
                   ? "Severe traffic allocation imbalance detected"
                   : "Visitor split matches expected 50/50 ratio"
@@ -218,8 +223,12 @@ export function DemoOverviewPage({
 
             <MetricCard
               label="Planned sample horizon"
-              value={`${verdict.peek_guard.sample_progress_pct.toFixed(1)}%`}
-              progressPct={verdict.peek_guard.sample_progress_pct}
+              value={
+                verdict.peek_guard.sample_progress_pct !== null
+                  ? `${verdict.peek_guard.sample_progress_pct.toFixed(1)}%`
+                  : "UNKNOWN"
+              }
+              progressPct={verdict.peek_guard.sample_progress_pct ?? undefined}
               caption="Completion toward planned visitors per arm"
               status={horizonCheck?.status ?? "UNKNOWN"}
             />
@@ -231,7 +240,11 @@ export function DemoOverviewPage({
                   ? `p = ${verdict.peek_guard.observed_one_sided_p_value.toFixed(4)}`
                   : "Insufficient data"
               }
-              caption={`Schedule-safe threshold: p < ${verdict.peek_guard.bonferroni_alpha.toFixed(4)}`}
+              caption={
+                verdict.peek_guard.bonferroni_alpha !== null
+                  ? `Schedule-safe threshold: p < ${verdict.peek_guard.bonferroni_alpha.toFixed(4)}`
+                  : "Threshold unavailable"
+              }
               status={disciplineCheck?.status ?? "UNKNOWN"}
             />
           </div>

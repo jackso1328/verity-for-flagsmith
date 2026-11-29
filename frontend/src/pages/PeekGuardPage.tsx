@@ -580,18 +580,33 @@ export function PeekGuardPage({
             <MetricCard
               label="Current vs planned visitors per arm"
               value={`${minCurrentArmVisitors.toLocaleString()} / ${decisionInput.planned_n_per_arm.toLocaleString()}`}
-              progressPct={decisionReport.sample_progress_pct}
-              caption={`${decisionReport.sample_progress_pct.toFixed(1)}% of planned sample horizon`}
+              progressPct={decisionReport.sample_progress_pct ?? undefined}
+              caption={
+                decisionReport.sample_progress_pct !== null
+                  ? `${decisionReport.sample_progress_pct.toFixed(1)}% of planned sample horizon`
+                  : "Planned horizon unconfigured"
+              }
               status={
-                decisionReport.sample_progress_pct >= 100 ? "GREEN" : "YELLOW"
+                (decisionReport.sample_progress_pct ?? 0) >= 100
+                  ? "GREEN"
+                  : "YELLOW"
               }
             />
 
             <MetricCard
               label="Traffic allocation (SRM)"
-              value={`p = ${decisionReport.srm_p_value.toFixed(3)}`}
+              value={
+                decisionReport.srm_p_value !== null
+                  ? `p = ${decisionReport.srm_p_value.toFixed(3)}`
+                  : "UNKNOWN"
+              }
               caption={`${decisionInput.control_visitors.toLocaleString()} control vs ${decisionInput.treatment_visitors.toLocaleString()} treatment`}
-              status={decisionReport.srm_p_value < 0.001 ? "RED" : "GREEN"}
+              status={
+                decisionReport.srm_p_value !== null &&
+                decisionReport.srm_p_value < 0.001
+                  ? "RED"
+                  : "GREEN"
+              }
             />
 
             <MetricCard
@@ -601,12 +616,17 @@ export function PeekGuardPage({
                   ? `p = ${decisionReport.observed_one_sided_p_value.toFixed(4)}`
                   : "Insufficient counts"
               }
-              caption={`Schedule-safe threshold across ${decisionInput.looks_performed} look(s): p < ${decisionReport.bonferroni_alpha.toFixed(4)}`}
+              caption={
+                decisionReport.bonferroni_alpha !== null
+                  ? `Schedule-safe threshold across ${decisionInput.looks_performed} look(s): p < ${decisionReport.bonferroni_alpha.toFixed(4)}`
+                  : "Threshold unavailable"
+              }
               status={
                 decisionReport.observed_one_sided_p_value !== null &&
+                decisionReport.bonferroni_alpha !== null &&
                 decisionReport.observed_one_sided_p_value <
                   decisionReport.bonferroni_alpha &&
-                decisionReport.sample_progress_pct >= 100
+                (decisionReport.sample_progress_pct ?? 0) >= 100
                   ? "GREEN"
                   : "YELLOW"
               }
@@ -623,7 +643,9 @@ export function PeekGuardPage({
                   key={check.name}
                   check={check}
                   extraEvidence={
-                    check.name === "peek_multiple_looks_discipline"
+                    check.name === "peek_multiple_looks_discipline" &&
+                    decisionReport.simulated_unadjusted_fp_rate !== null &&
+                    decisionReport.simulated_fixed_horizon_fp_rate !== null
                       ? [
                           `Simulated unadjusted A/A FP risk: ${(decisionReport.simulated_unadjusted_fp_rate * 100).toFixed(1)}%`,
                           `Fixed-horizon A/A FP rate: ${(decisionReport.simulated_fixed_horizon_fp_rate * 100).toFixed(1)}%`,

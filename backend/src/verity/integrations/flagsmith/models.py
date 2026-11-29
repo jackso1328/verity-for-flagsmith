@@ -1,14 +1,27 @@
 """Parsed Flagsmith concepts used by Verity.
 
-Only fields confirmed in Flagsmith's serializers (see docs/FLAGSMITH_INTEGRATION.md) are modelled.
+Only fields confirmed in Flagsmith's serializers (`api/experimentation/serializers.py`,
+`api/organisations/serializers.py`, `api/projects/serializers.py`, and
+`api/environments/serializers.py`) are modelled.
 """
 
 from __future__ import annotations
 
 from datetime import datetime
+from enum import StrEnum
 from typing import Any
 
 from pydantic import BaseModel, Field
+
+
+class DataProvenance(StrEnum):
+    """Explicit origin of every live value displayed or analysed by Verity."""
+
+    FLAGSMITH_API = "flagsmith_api"
+    WAREHOUSE = "warehouse"
+    VERITY_CALCULATED = "verity_calculated"
+    USER_SUPPLIED = "user_supplied"
+    UNAVAILABLE = "unavailable"
 
 
 class OrganisationInfo(BaseModel):
@@ -49,12 +62,15 @@ class WarehouseConnectionInfo(BaseModel):
     name: str = ""
     total_events_received: int | None = None
     unique_events_count: int | None = None
+    last_event_received_at: datetime | None = None
 
 
 class MultivariateOptionInfo(BaseModel):
     id: int | None = None
     key: str | None = None
     string_value: str | None = None
+    integer_value: int | None = None
+    boolean_value: bool | None = None
     default_percentage_allocation: float | None = None
 
 
@@ -67,12 +83,38 @@ class ExperimentFeatureInfo(BaseModel):
 
 
 class ExperimentMetricInfo(BaseModel):
+    """Metric attachment serialized inside ``ExperimentListSerializer`` / ``DetailSerializer``."""
+
     id: int | None = None
     metric: int | None = None
     metric_name: str = ""
     aggregation: str = ""
     direction: str = ""
     expected_direction: str = ""
+
+
+class EnvironmentMetricDefinition(BaseModel):
+    """Full metric definition returned by ``GET /api/v1/environments/<key>/experiment-metrics/``."""
+
+    id: int
+    name: str
+    description: str = ""
+    aggregation: str = ""  # occurrence | count | sum | mean
+    direction: str = ""  # up | down | informational
+    event_name: str | None = None
+
+
+class RolloutVariantAllocation(BaseModel):
+    multivariate_feature_option: int
+    percentage_allocation: float
+
+
+class ExperimentRolloutInfo(BaseModel):
+    """Rollout override returned on ``ExperimentDetailSerializer.experiment_rollout``."""
+
+    enabled: bool = False
+    rollout_percentage: float = 0.0
+    multivariate_feature_state_values: list[RolloutVariantAllocation] = Field(default_factory=list)
 
 
 class ExperimentSummary(BaseModel):
@@ -88,6 +130,9 @@ class ExperimentSummary(BaseModel):
     hypothesis: str = ""
     feature: int | ExperimentFeatureInfo | None = None
     metrics: list[ExperimentMetricInfo] = Field(default_factory=list)
+    experiment_rollout: ExperimentRolloutInfo | None = None
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
     started_at: datetime | None = None
     ended_at: datetime | None = None
 
@@ -104,6 +149,18 @@ class ExperimentSummary(BaseModel):
         if isinstance(self.feature, ExperimentFeatureInfo):
             return self.feature.name
         return None
+
+
+class ExposuresEnvelope(BaseModel):
+    """Wrapper around ``GET /api/v1/environments/<key>/experiments/<id>/exposures/``."""
+
+    as_of: datetime | None = None
+    last_error_at: datetime | None = None
+    refresh_requested_at: datetime | None = None
+    is_final: bool = False
+    excluded_identities: int | None = None
+    exposures_by_variant: dict[str, int] = Field(default_factory=dict)
+    has_payload: bool = False
 
 
 class ResultsEnvelope(BaseModel):

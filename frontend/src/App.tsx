@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import {
   connectLiveFlagsmith,
   disconnectLiveSession,
+  evaluateLivePeekGuard,
   evaluateVerdict,
   fetchLiveExperimentDetail,
   fetchLiveOverview,
@@ -9,6 +10,7 @@ import {
   fetchPresets,
   runCanary,
   runGuardedLiveCanary,
+  runLiveExperimentEvidenceInspection,
   runPeekAnalyze,
   runPeekSimulation,
   selectLiveResources,
@@ -38,6 +40,7 @@ import type {
   LiveConnectRequest,
   LiveExperimentDataView,
   LiveNavPage,
+  LivePeekEvaluateRequest,
   LiveSelectRequest,
   LiveSessionStateResponse,
   LiveWorkspaceOverviewResponse,
@@ -67,6 +70,9 @@ const EMPTY_LIVE_SESSION: LiveSessionStateResponse = {
   selected_environment_is_production: false,
   has_selected_environment_key: false,
   selected_experiment_id: null,
+  selected_metric_id: null,
+  selected_treatment_key: null,
+  verification_records: [],
   limitations: [],
 };
 
@@ -160,11 +166,13 @@ export default function App() {
     fault_mode: "none",
     seed: 42,
   });
-  const [liveCanaryReport, setLiveCanaryReport] =
+  const [liveSyntheticCanaryReport, setLiveSyntheticCanaryReport] =
+    useState<CanaryReport | null>(null);
+  const [liveObservationalReport, setLiveObservationalReport] =
     useState<CanaryReport | null>(null);
   const [liveCanaryLoading, setLiveCanaryLoading] = useState(false);
 
-  const [liveDecisionInput, setLiveDecisionInput] =
+  const [liveManualInput, setLiveManualInput] =
     useState<ExperimentDecisionInput>({
       experiment_name: "manual-snapshot",
       control_visitors: 500,
@@ -300,8 +308,26 @@ export default function App() {
   }
 
   /* ========================================================================
-     LIVE ACTIONS
+     LIVE ACTIONS (With automatic stale-result invalidation on selection change)
      ======================================================================== */
+  async function refreshLiveWorkspace() {
+    setLiveLoading(true);
+    setErrorMessage(null);
+    try {
+      const ov = await fetchLiveOverview();
+      setLiveOverview(ov);
+      setLiveSession(ov.session);
+      setLiveExperimentData(ov.selected_experiment_data);
+      setLiveSyntheticCanaryReport(ov.latest_canary_report);
+      setLiveObservationalReport(ov.latest_observational_report);
+      setLiveDecisionReport(ov.peek_decision);
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : String(err));
+    } finally {
+      setLiveLoading(false);
+    }
+  }
+
   async function handleEnterLiveMode() {
     setErrorMessage(null);
     try {
@@ -323,7 +349,8 @@ export default function App() {
   ): Promise<LiveSessionStateResponse> {
     const res = await connectLiveFlagsmith(req);
     setLiveSession(res);
-    setLiveCanaryReport(null);
+    setLiveSyntheticCanaryReport(null);
+    setLiveObservationalReport(null);
     setLiveDecisionReport(null);
     return res;
   }
@@ -331,12 +358,32 @@ export default function App() {
   async function handleLiveSelectResources(
     req: LiveSelectRequest,
   ): Promise<LiveSessionStateResponse> {
+    // Clear client-cached reports immediately when underlying selection changes!
+    if (
+      req.environment_id !== undefined ||
+      req.manual_environment_key !== undefined ||
+      req.project_id !== undefined
+    ) {
+      setLiveSyntheticCanaryReport(null);
+      setLiveObservationalReport(null);
+      setLiveDecisionReport(null);
+    } else if (
+      req.experiment_id !== undefined ||
+      req.metric_id !== undefined ||
+      req.treatment_key !== undefined
+    ) {
+      setLiveObservationalReport(null);
+      setLiveDecisionReport(null);
+    }
+
     const res = await selectLiveResources(req);
     setLiveSession(res);
     if (res.selected_experiment_id !== null) {
       try {
         const detail = await fetchLiveExperimentDetail(
           res.selected_experiment_id,
+          res.selected_metric_id,
+          res.selected_treatment_key,
         );
         setLiveExperimentData(detail);
       } catch {
@@ -348,24 +395,6 @@ export default function App() {
     return res;
   }
 
-  async function refreshLiveWorkspace() {
-    setLiveLoading(true);
-    setErrorMessage(null);
-    try {
-      const ov = await fetchLiveOverview();
-      setLiveOverview(ov);
-      setLiveSession(ov.session);
-      setLiveExperimentData(ov.selected_experiment_data);
-      if (ov.peek_decision) {
-        setLiveDecisionReport(ov.peek_decision);
-      }
-    } catch (err) {
-      setErrorMessage(err instanceof Error ? err.message : String(err));
-    } finally {
-      setLiveLoading(false);
-    }
-  }
-
   async function handleFinishLiveWizard() {
     setScreen("live");
     setLivePage("live_overview");
@@ -375,17 +404,61 @@ export default function App() {
   async function handleSelectLiveExperiment(experimentId: number) {
     setLiveLoading(true);
     setErrorMessage(null);
+    setLiveObservationalReport(null);
+    setLiveDecisionReport(null);
     try {
-      const sess = await selectLiveResources({ experiment_id: experimentId });
-      setLiveSession(sess);
-      const detail = await fetchLiveExperimentDetail(experimentId);
-      setLiveExperimentData(detail);
-      const ov = await fetchLiveOverview();
-      setLiveOverview(ov);
+      await selectLiveResources({ experiment_id: experimentId });
+      await refreshLiveWorkspace();
     } catch (err) {
       setErrorMessage(err instanceof Error ? err.message : String(err));
     } finally {
       setLiveLoading(false);
+    }
+  }
+
+  async function handleSelectLiveMetric(metricId: number) {
+    setLiveLoading(true);
+    setErrorMessage(null);
+    setLiveObservationalReport(null);
+    setLiveDecisionReport(null);
+    try {
+      await selectLiveResources({ metric_id: metricId });
+      await refreshLiveWorkspace();
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : String(err));
+    } finally {
+      setLiveLoading(false);
+    }
+  }
+
+  async function handleSelectLiveTreatment(treatmentKey: string) {
+    setLiveLoading(true);
+    setErrorMessage(null);
+    setLiveObservationalReport(null);
+    setLiveDecisionReport(null);
+    try {
+      await selectLiveResources({ treatment_key: treatmentKey });
+      await refreshLiveWorkspace();
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : String(err));
+    } finally {
+      setLiveLoading(false);
+    }
+  }
+
+  async function handleInspectRealEvidence() {
+    setLiveCanaryLoading(true);
+    setErrorMessage(null);
+    try {
+      const res = await runLiveExperimentEvidenceInspection();
+      setLiveObservationalReport(res);
+      const ov = await fetchLiveOverview();
+      setLiveOverview(ov);
+      setLiveSession(ov.session);
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : String(err));
+    } finally {
+      setLiveCanaryLoading(false);
     }
   }
 
@@ -394,7 +467,10 @@ export default function App() {
     setErrorMessage(null);
     try {
       const res = await runGuardedLiveCanary(req);
-      setLiveCanaryReport(res);
+      setLiveSyntheticCanaryReport(res);
+      const ov = await fetchLiveOverview();
+      setLiveOverview(ov);
+      setLiveSession(ov.session);
     } catch (err) {
       setErrorMessage(err instanceof Error ? err.message : String(err));
     } finally {
@@ -402,13 +478,27 @@ export default function App() {
     }
   }
 
-  async function handleAnalyzeLiveDecision(
-    overrideInput?: ExperimentDecisionInput,
-  ) {
+  async function handleEvaluateLivePeek(req: LivePeekEvaluateRequest) {
     setLiveDecisionLoading(true);
     setErrorMessage(null);
     try {
-      const res = await runPeekAnalyze(overrideInput ?? liveDecisionInput);
+      const res = await evaluateLivePeekGuard(req);
+      setLiveDecisionReport(res);
+      const ov = await fetchLiveOverview();
+      setLiveOverview(ov);
+      setLiveSession(ov.session);
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : String(err));
+    } finally {
+      setLiveDecisionLoading(false);
+    }
+  }
+
+  async function handleEvaluateManualFallback() {
+    setLiveDecisionLoading(true);
+    setErrorMessage(null);
+    try {
+      const res = await runPeekAnalyze(liveManualInput);
       setLiveDecisionReport(res);
     } catch (err) {
       setErrorMessage(err instanceof Error ? err.message : String(err));
@@ -437,7 +527,8 @@ export default function App() {
       setLiveSession(cleared);
       setLiveOverview(null);
       setLiveExperimentData(null);
-      setLiveCanaryReport(null);
+      setLiveSyntheticCanaryReport(null);
+      setLiveObservationalReport(null);
       setLiveDecisionReport(null);
       setScreen("entry");
     } catch (err) {
@@ -445,15 +536,14 @@ export default function App() {
     }
   }
 
-  // Check passive session status once only if returning to entry is unnecessary;
-  // keep initial load completely credential-free and Flagsmith-network-free!
   useEffect(() => {
-    // No network calls to Flagsmith on entry screen load.
+    // Entry screen loads with zero Flagsmith credentials or network calls.
   }, []);
 
-  /* ========================================================================
-     RENDER BY WORKSPACE SCREEN
-     ======================================================================== */
+  const activeLiveProjectName =
+    liveSession.projects.find((p) => p.id === liveSession.selected_project_id)
+      ?.name ?? null;
+
   if (screen === "entry") {
     return (
       <WorkspaceEntryPage
@@ -562,7 +652,6 @@ export default function App() {
     );
   }
 
-  // Live Flagsmith Workspace
   return (
     <div className="app-layout">
       <AppSidebar
@@ -609,19 +698,16 @@ export default function App() {
 
           {livePage === "live_experiments" && (
             <LiveExperimentsPage
+              projectName={activeLiveProjectName}
               environmentName={liveSession.selected_environment_name}
               experiments={liveSession.experiments}
               selectedExperimentId={liveSession.selected_experiment_id}
               experimentData={liveExperimentData}
               loading={liveLoading}
               onSelectExperiment={(id) => void handleSelectLiveExperiment(id)}
-              onRefreshExperiment={() => {
-                if (liveSession.selected_experiment_id !== null) {
-                  void handleSelectLiveExperiment(
-                    liveSession.selected_experiment_id,
-                  );
-                }
-              }}
+              onSelectMetric={(mid) => void handleSelectLiveMetric(mid)}
+              onSelectTreatment={(tKey) => void handleSelectLiveTreatment(tKey)}
+              onRefreshExperiment={() => void refreshLiveWorkspace()}
               onNavigateLive={setLivePage}
             />
           )}
@@ -629,10 +715,13 @@ export default function App() {
           {livePage === "live_canary" && (
             <LiveCanaryPage
               session={liveSession}
+              experimentData={liveExperimentData}
               spec={liveCanarySpec}
               onChangeSpec={setLiveCanarySpec}
-              report={liveCanaryReport}
+              syntheticReport={liveSyntheticCanaryReport}
+              observationalReport={liveObservationalReport}
               loading={liveCanaryLoading}
+              onInspectRealEvidence={() => void handleInspectRealEvidence()}
               onRunLiveCanary={(req) => void handleRunLiveCanary(req)}
               onNavigateLive={setLivePage}
             />
@@ -640,11 +729,15 @@ export default function App() {
 
           {livePage === "live_peek" && (
             <LivePeekGuardPage
+              projectName={activeLiveProjectName}
+              environmentName={liveSession.selected_environment_name}
               experimentData={liveExperimentData}
-              decisionInput={liveDecisionInput}
-              onChangeDecisionInput={setLiveDecisionInput}
-              onAnalyzeExperiment={(override) =>
-                void handleAnalyzeLiveDecision(override)
+              onSelectMetric={(mid) => void handleSelectLiveMetric(mid)}
+              onEvaluateLivePeek={(req) => void handleEvaluateLivePeek(req)}
+              manualInput={liveManualInput}
+              onChangeManualInput={setLiveManualInput}
+              onEvaluateManualFallback={() =>
+                void handleEvaluateManualFallback()
               }
               decisionReport={liveDecisionReport}
               decisionLoading={liveDecisionLoading}

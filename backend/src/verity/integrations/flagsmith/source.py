@@ -48,11 +48,15 @@ class FlagsmithExperimentationSource:
 
     def list_warehouse_connections(self) -> list[WarehouseConnectionInfo]:
         return parse_warehouse_connections(
-            self._client.get_json(f"{self._base}/warehouse-connections/")
+            self._client.get_paginated_list(
+                f"{self._base}/warehouse-connections/", what="warehouse connections"
+            )
         )
 
     def list_experiments(self) -> list[ExperimentSummary]:
-        return parse_experiments(self._client.get_json(f"{self._base}/experiments/"))
+        return parse_experiments(
+            self._client.get_paginated_list(f"{self._base}/experiments/", what="experiments")
+        )
 
     def get_results(self, experiment_id: int) -> ResultsEnvelope:
         return parse_results(

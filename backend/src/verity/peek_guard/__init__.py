@@ -4,6 +4,7 @@ from verity.peek_guard.evaluator import (
     ExperimentDecisionInput,
     PeekDecisionReport,
     evaluate_experiment_decision,
+    evaluate_live_peek_guard,
     two_arm_srm_p_value,
 )
 from verity.peek_guard.models import (
@@ -38,6 +39,7 @@ __all__ = [
     "WilsonInterval",
     "ZTestOutcome",
     "evaluate_experiment_decision",
+    "evaluate_live_peek_guard",
     "evaluate_trajectory",
     "generate_look_schedule",
     "one_sided_two_proportion_z_test",

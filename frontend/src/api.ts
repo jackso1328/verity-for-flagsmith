@@ -7,6 +7,7 @@ import type {
   LiveCanaryGuardedRequest,
   LiveConnectRequest,
   LiveExperimentDataView,
+  LivePeekEvaluateRequest,
   LiveSelectRequest,
   LiveSessionStateResponse,
   LiveWorkspaceOverviewResponse,
@@ -132,10 +133,35 @@ export function fetchLiveOverview(): Promise<LiveWorkspaceOverviewResponse> {
 
 export function fetchLiveExperimentDetail(
   experimentId: number,
+  metricId?: number | null,
+  treatmentKey?: string | null,
 ): Promise<LiveExperimentDataView> {
+  const params = new URLSearchParams();
+  if (metricId !== undefined && metricId !== null) {
+    params.set("metric_id", String(metricId));
+  }
+  if (treatmentKey) {
+    params.set("treatment_key", treatmentKey);
+  }
+  const qs = params.toString();
   return requestJson<LiveExperimentDataView>(
-    `/api/v1/live/experiments/${experimentId}`,
+    `/api/v1/live/experiments/${experimentId}${qs ? `?${qs}` : ""}`,
   );
+}
+
+export function runLiveExperimentEvidenceInspection(): Promise<CanaryReport> {
+  return requestJson<CanaryReport>("/api/v1/live/canary/inspect", {
+    method: "POST",
+  });
+}
+
+export function evaluateLivePeekGuard(
+  req: LivePeekEvaluateRequest,
+): Promise<PeekDecisionReport> {
+  return requestJson<PeekDecisionReport>("/api/v1/live/peek/evaluate", {
+    method: "POST",
+    body: JSON.stringify(req),
+  });
 }
 
 export function runGuardedLiveCanary(

@@ -1,14 +1,19 @@
-"""Verification and root-cause diagnosis for Ground-Truth Canary."""
+"""Verification and root-cause diagnosis for Ground-Truth Canary (Mode 1 & Mode 2)."""
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass
 
 import httpx
 from pydantic import SecretStr
 
-from verity.canary.generator import EXPOSURE_EVENT_NAME, GeneratedCanaryBatch, generate_canary_batch
+from verity.canary.generator import (
+    EXPOSURE_EVENT_NAME,
+    GeneratedCanaryBatch,
+    generate_canary_batch,
+)
 from verity.canary.models import (
     CanaryDiscrepancy,
     CanaryReport,
@@ -18,7 +23,10 @@ from verity.canary.models import (
 )
 from verity.config import Settings
 from verity.integrations.flagsmith.client import FlagsmithClient
+from verity.integrations.flagsmith.discovery import LiveExperimentDataView
 from verity.integrations.flagsmith.errors import FlagsmithError
+from verity.integrations.flagsmith.models import WarehouseConnectionInfo
+from verity.integrations.flagsmith.parsing import is_production_like_name
 from verity.integrations.flagsmith.source import FlagsmithExperimentationSource
 from verity.models import CheckResult, VerificationStatus, aggregate_status
 
@@ -34,12 +42,17 @@ class ObservedTelemetry:
     distinct_event_names: list[str]
 
 
+def _event_counts_by_name(events: Sequence[SyntheticEvent]) -> dict[str, int]:
+    counts = Counter(ev.event for ev in events)
+    return dict(sorted(counts.items()))
+
+
 def emulate_flagsmith_pipeline(
     batch: GeneratedCanaryBatch,
 ) -> ObservedTelemetry:
     """Apply Flagsmith's verified ingestion and per-identity exposure->conversion join rules.
 
-    Mirrors the rules documented in Flagsmith's `sdk_events.py` and `run-an-experiment`:
+    Mirrors the rules in Flagsmith's `sdk_events.py` and `results_query.py`:
     - `$flag_exposure` requires a non-empty `identifier`, matching `feature_name`, and a non-empty
       variation key in `value`. Identities served multiple distinct variants are quarantined.
     - Conversion events must match `spec.expected_event_name` **case-sensitively** and carry the
@@ -48,7 +61,6 @@ def emulate_flagsmith_pipeline(
     spec = batch.spec
     valid_variants = {spec.control_key, spec.treatment_key}
 
-    # Track first exposure per identity and quarantine multi-variant identities.
     first_exposure: dict[str, tuple[str, int]] = {}
     quarantined: set[str] = set()
     distinct_names: set[str] = set()
@@ -84,7 +96,6 @@ def emulate_flagsmith_pipeline(
     for variant_key, _ in first_exposure.values():
         exposures_by_variant[variant_key] += 1
 
-    # Occurrence metric: count unique enrolled identities converting at/after exposure.
     converted_identities: dict[str, set[str]] = {
         spec.control_key: set(),
         spec.treatment_key: set(),
@@ -176,7 +187,9 @@ def evaluate_canary_observations(
             CheckResult(
                 name="canary_exposures_attributed",
                 status=VerificationStatus.RED,
-                summary=f"Expected {total_exp_exp} attributed exposures, observed {total_obs_exp}.",
+                summary=(
+                    f"Expected {total_exp_exp} attributed exposures, observed {total_obs_exp}."
+                ),
             )
         )
     else:
@@ -294,9 +307,12 @@ def evaluate_canary_observations(
         status=status,
         spec=spec,
         summary=summary,
+        writes_synthetic_events=False,
+        attribution_verified=(status is VerificationStatus.GREEN),
         events_generated=len(batch.events),
         events_accepted=observed.accepted,
         events_rejected=observed.rejected,
+        emitted_event_counts=_event_counts_by_name(batch.events),
         expected_exposures=batch.expected_exposures,
         observed_exposures=observed.exposures_by_variant,
         expected_conversions=batch.expected_conversions,
@@ -324,7 +340,8 @@ def send_events_to_flagsmith(
 ) -> tuple[int, int]:
     """POST synthetic Canary events to Flagsmith's `/api/v1/events/` endpoint.
 
-    This sends SDK telemetry events only — it never creates, modifies, or deletes flags.
+    NOTE: This is an explicit SDK telemetry write operation to the target environment's
+    warehouse; feature flag configurations are never created, modified, or toggled.
     """
     payload = {"events": [ev.model_dump(exclude_none=True) for ev in events]}
     headers = {
@@ -365,14 +382,26 @@ def run_live_canary(
     settings: Settings,
     spec: CanarySpec,
     *,
+    environment_name: str | None = None,
     ingest_transport: httpx.BaseTransport | None = None,
     mgmt_transport: httpx.BaseTransport | None = None,
 ) -> CanaryReport:
-    """Run Ground-Truth Canary against a configured self-hosted Flagsmith instance.
+    """Mode 1: Submit deterministic synthetic telemetry to a non-production Flagsmith environment.
 
-    If Flagsmith is not configured or cannot be reached, returns ``UNKNOWN`` honestly.
+    Never claims ``GREEN`` unless variant-level exposure and conversion attribution are actually
+    observed. When only HTTP ingestion and warehouse event names can be confirmed via the
+    Management API, reports ``YELLOW`` ("Event ingestion verified; variant-level attribution
+    not verified.").
     """
     batch = generate_canary_batch(spec)
+    emitted_counts = _event_counts_by_name(batch.events)
+
+    if environment_name and is_production_like_name(environment_name):
+        raise ValueError(
+            f"Refusing to send synthetic Canary events to production-like environment "
+            f"'{environment_name}'."
+        )
+
     missing = settings.missing_for_flagsmith()
     if missing:
         check = CheckResult(
@@ -386,9 +415,13 @@ def run_live_canary(
             status=VerificationStatus.UNKNOWN,
             spec=spec,
             summary="Live Flagsmith is not configured; Canary status is UNKNOWN.",
+            target_environment_name=environment_name,
+            writes_synthetic_events=False,
+            attribution_verified=False,
             events_generated=len(batch.events),
             events_accepted=0,
             events_rejected=0,
+            emitted_event_counts=emitted_counts,
             expected_exposures=batch.expected_exposures,
             observed_exposures={},
             expected_conversions=batch.expected_conversions,
@@ -419,9 +452,13 @@ def run_live_canary(
             status=VerificationStatus.UNKNOWN,
             spec=spec,
             summary=f"Live Canary could not verify event ingestion: {exc}",
+            target_environment_name=environment_name,
+            writes_synthetic_events=True,
+            attribution_verified=False,
             events_generated=len(batch.events),
             events_accepted=0,
             events_rejected=0,
+            emitted_event_counts=emitted_counts,
             expected_exposures=batch.expected_exposures,
             observed_exposures={},
             expected_conversions=batch.expected_conversions,
@@ -429,9 +466,10 @@ def run_live_canary(
             checks=[check],
         )
 
-    # Read warehouse connection metadata & recorded event names via GET-only FlagsmithClient.
     observed_names: list[str] = []
+    discrepancies: list[CanaryDiscrepancy] = []
     warehouse_check: CheckResult
+
     with FlagsmithClient(
         settings.flagsmith_api_url,
         settings.flagsmith_admin_api_key,
@@ -458,22 +496,54 @@ def run_live_canary(
                 )
                 if isinstance(ev_payload, dict) and isinstance(ev_payload.get("events"), list):
                     observed_names = [str(x) for x in ev_payload["events"]]
-                if spec.expected_event_name in observed_names:
+
+                has_exp = EXPOSURE_EVENT_NAME in observed_names
+                has_conv = spec.expected_event_name in observed_names
+                near_misses = [
+                    n
+                    for n in observed_names
+                    if n != EXPOSURE_EVENT_NAME
+                    and n.lower() == spec.expected_event_name.lower()
+                    and n != spec.expected_event_name
+                ]
+                if has_exp and has_conv:
                     warehouse_check = CheckResult(
                         name="canary_warehouse_observation",
                         status=VerificationStatus.GREEN,
                         summary=(
-                            f"Warehouse confirmed receipt of event '{spec.expected_event_name}' "
+                            f"Warehouse confirmed receipt of '{EXPOSURE_EVENT_NAME}' and "
+                            f"'{spec.expected_event_name}' "
                             f"(total events received: {conn.total_events_received})."
                         ),
                     )
                 else:
+                    if near_misses and not has_conv:
+                        discrepancies.append(
+                            CanaryDiscrepancy(
+                                category="event_name_mismatch",
+                                expected=spec.expected_event_name,
+                                observed=near_misses[0],
+                                likely_cause=(
+                                    f"Case-sensitive event name mismatch in warehouse: "
+                                    f"observed '{near_misses[0]}', expected "
+                                    f"'{spec.expected_event_name}'."
+                                ),
+                            )
+                        )
+                    missing_ev = [
+                        n
+                        for n, present in (
+                            (EXPOSURE_EVENT_NAME, has_exp),
+                            (spec.expected_event_name, has_conv),
+                        )
+                        if not present
+                    ]
                     warehouse_check = CheckResult(
                         name="canary_warehouse_observation",
                         status=VerificationStatus.RED,
                         summary=(
-                            f"Expected event '{spec.expected_event_name}' was not found in "
-                            f"warehouse event names ({observed_names})."
+                            f"Expected event(s) {missing_ev} not found in warehouse "
+                            f"event names ({observed_names})."
                         ),
                     )
         except FlagsmithError as exc:
@@ -488,6 +558,16 @@ def run_live_canary(
         if accepted == len(batch.events) and rejected == 0
         else VerificationStatus.RED
     )
+    if ingestion_status is VerificationStatus.RED:
+        discrepancies.append(
+            CanaryDiscrepancy(
+                category="ingestion_rejection",
+                expected=f"{len(batch.events)} accepted, 0 rejected",
+                observed=f"{accepted} accepted, {rejected} rejected",
+                likely_cause="Flagsmith events endpoint rejected one or more synthetic events.",
+            )
+        )
+
     ingestion_check = CheckResult(
         name="canary_event_ingestion",
         status=ingestion_status,
@@ -495,38 +575,469 @@ def run_live_canary(
             f"Flagsmith events endpoint accepted {accepted}/{len(batch.events)} events "
             f"({rejected} rejected)."
         ),
-    )
-    # Without direct read-only SQL to flagsmith_exp.events, per-variant join counts remain
-    # unverified from the Management API alone unless an experiment refresh runs; report honestly.
-    join_check = CheckResult(
-        name="canary_variant_join",
-        status=VerificationStatus.YELLOW
-        if warehouse_check.status is VerificationStatus.GREEN
-        and ingestion_status is VerificationStatus.GREEN
-        else warehouse_check.status,
-        summary=(
-            "Events accepted and observed in warehouse metadata; per-variant SQL join check "
-            "requires read-only warehouse SQL or a dedicated Canary experiment readout."
-            if warehouse_check.status is VerificationStatus.GREEN
-            else "Per-variant join could not be confirmed."
-        ),
-        required=False,
+        details={
+            "exposure_events_sent": str(emitted_counts.get(EXPOSURE_EVENT_NAME, 0)),
+            "conversion_events_sent": str(
+                emitted_counts.get(batch.emitted_conversion_event_name, 0)
+            ),
+            "conversion_event_name": batch.emitted_conversion_event_name,
+        },
     )
 
-    checks = [ingestion_check, warehouse_check, join_check]
+    # STRICT REQUIRED ATTRIBUTION CHECKS (never optional, never assumed GREEN without evidence)
+    both_upstream_green = (
+        ingestion_status is VerificationStatus.GREEN
+        and warehouse_check.status is VerificationStatus.GREEN
+    )
+    attr_status = VerificationStatus.YELLOW if both_upstream_green else VerificationStatus.UNKNOWN
+    attr_reason = (
+        "Event ingestion verified; variant-level attribution not verified "
+        "(Flagsmith Management API exposes distinct warehouse event names, not per-identity "
+        "SQL exposure-to-conversion joins)."
+        if both_upstream_green
+        else "Variant-level attribution could not be checked because ingestion or warehouse "
+        "event observation did not pass."
+    )
+
+    exposure_attr_check = CheckResult(
+        name="canary_exposures_attributed",
+        status=attr_status,
+        required=True,
+        summary=attr_reason,
+    )
+    conversion_attr_check = CheckResult(
+        name="canary_conversions_attributed",
+        status=attr_status,
+        required=True,
+        summary=attr_reason,
+    )
+
+    checks = [
+        ingestion_check,
+        warehouse_check,
+        exposure_attr_check,
+        conversion_attr_check,
+    ]
     overall = aggregate_status(c.effective_status for c in checks)
+
+    if both_upstream_green:
+        summary_msg = "Event ingestion verified; variant-level attribution not verified."
+    elif overall is VerificationStatus.RED:
+        summary_msg = f"Live Canary failed: {warehouse_check.summary}"
+    else:
+        summary_msg = f"Live Canary unverified ({overall.value}): {warehouse_check.summary}"
+
+    limitations = [
+        "Synthetic Canary submits test events to /api/v1/events/ in the selected non-production "
+        "environment; it does not inspect your application's own SDK code path.",
+        "Flagsmith's REST Management API exposes distinct warehouse event names rather than "
+        "raw per-identity SQL rows, so variant-level attribution remains YELLOW until verified "
+        "via computed experiment results (Mode 2) or direct warehouse SQL.",
+    ]
+
     return CanaryReport(
         mode=ExecutionMode.LIVE_FLAGSMITH,
         status=overall,
         spec=spec,
-        summary=(f"Live Flagsmith Canary: {overall.value} — {warehouse_check.summary}"),
+        summary=summary_msg,
+        target_environment_name=environment_name,
+        writes_synthetic_events=True,
+        attribution_verified=False,
         events_generated=len(batch.events),
         events_accepted=accepted,
         events_rejected=rejected,
+        emitted_event_counts=emitted_counts,
         expected_exposures=batch.expected_exposures,
         observed_exposures={},
         expected_conversions=batch.expected_conversions,
         observed_attributed_conversions={},
         observed_event_names=observed_names,
+        discrepancies=discrepancies,
+        limitations=limitations,
+        checks=checks,
+    )
+
+
+def inspect_real_experiment_evidence(
+    exp_view: LiveExperimentDataView,
+    warehouses: Sequence[WarehouseConnectionInfo],
+    *,
+    environment_name: str | None = None,
+) -> CanaryReport:
+    """Mode 2: Read-only inspection of actual Flagsmith experiment & warehouse evidence.
+
+    Never sends synthetic events. Evaluates real warehouse status, multivariate variation keys,
+    distinct warehouse event names, quarantined multi-variant exposures, and observed per-variant
+    exposure/conversion rows from Flagsmith's computed results.
+    """
+    selected_metric = exp_view.selected_metric
+    expected_ev = (
+        selected_metric.event_name
+        if selected_metric and selected_metric.event_name
+        else "unknown_metric_event"
+    )
+    non_ctrl = [v for v in exp_view.configured_variants if v != "control"]
+    trt_key = exp_view.selected_treatment_key or (non_ctrl[0] if non_ctrl else "treatment")
+
+    spec = CanarySpec(
+        experiment_name=exp_view.name,
+        feature_name=exp_view.feature_name or f"feature_{exp_view.feature_id or 0}",
+        expected_event_name=expected_ev,
+        control_key="control",
+        treatment_key=trt_key if trt_key != "control" else "treatment",
+        exposures_per_variant=10,
+    )
+
+    checks: list[CheckResult] = []
+    discrepancies: list[CanaryDiscrepancy] = []
+    limitations: list[str] = [
+        "Observational inspection of real Flagsmith experiment data (read-only; zero synthetic "
+        "events sent). Confirms whether live exposures and metric events arrived and joined per "
+        "variant, not exact recall against a known synthetic ground-truth batch."
+    ]
+
+    # Check 1: Warehouse connection active
+    if not warehouses:
+        checks.append(
+            CheckResult(
+                name="canary_warehouse_observation",
+                status=VerificationStatus.RED,
+                summary="Environment has no active warehouse connection configured in Flagsmith.",
+            )
+        )
+    else:
+        wh = warehouses[0]
+        if wh.status == "connected":
+            checks.append(
+                CheckResult(
+                    name="canary_warehouse_observation",
+                    status=VerificationStatus.GREEN,
+                    summary=(
+                        f"Warehouse '{wh.name or wh.warehouse_type}' is connected "
+                        f"(total events received: {wh.total_events_received})."
+                    ),
+                )
+            )
+        elif wh.status == "errored":
+            checks.append(
+                CheckResult(
+                    name="canary_warehouse_observation",
+                    status=VerificationStatus.RED,
+                    summary=f"Warehouse '{wh.name or wh.warehouse_type}' is in 'errored' state.",
+                )
+            )
+        else:
+            checks.append(
+                CheckResult(
+                    name="canary_warehouse_observation",
+                    status=VerificationStatus.YELLOW,
+                    summary=(
+                        f"Warehouse '{wh.name or wh.warehouse_type}' status is '{wh.status}'."
+                    ),
+                )
+            )
+
+    # Check 2: Multivariate variation keys configured
+    if exp_view.unkeyed_multivariate_options > 0:
+        discrepancies.append(
+            CanaryDiscrepancy(
+                category="unkeyed_variants",
+                expected="All multivariate options have an explicit variation 'key'",
+                observed=f"{exp_view.unkeyed_multivariate_options} option(s) have key=null",
+                likely_cause=(
+                    "Multivariate option(s) lack a variation key; Flagsmith cannot attribute "
+                    "their exposures or run valid SRM checks."
+                ),
+            )
+        )
+        checks.append(
+            CheckResult(
+                name="canary_variant_keys_configured",
+                status=VerificationStatus.RED,
+                summary=(
+                    f"{exp_view.unkeyed_multivariate_options} multivariate option(s) on feature "
+                    f"'{exp_view.feature_name}' lack a variation key."
+                ),
+            )
+        )
+    else:
+        checks.append(
+            CheckResult(
+                name="canary_variant_keys_configured",
+                status=VerificationStatus.GREEN,
+                summary=(
+                    f"Feature '{exp_view.feature_name or exp_view.feature_id}' defines explicit "
+                    f"variant keys: {', '.join(exp_view.configured_variants)}."
+                ),
+            )
+        )
+
+    # Check 3: Event name alignment in warehouse (if warehouse distinct events & metric event known)
+    obs_names = list(exp_view.warehouse_distinct_events)
+    if selected_metric is None or selected_metric.event_name is None:
+        checks.append(
+            CheckResult(
+                name="canary_event_name_alignment",
+                status=VerificationStatus.UNKNOWN,
+                summary=(
+                    "Metric target event name could not be resolved from "
+                    "/experiment-metrics/; event-name casing alignment could not be checked."
+                ),
+            )
+        )
+    elif not obs_names:
+        checks.append(
+            CheckResult(
+                name="canary_event_name_alignment",
+                status=(
+                    VerificationStatus.YELLOW
+                    if exp_view.results_accessible
+                    else VerificationStatus.UNKNOWN
+                ),
+                summary=(
+                    "Distinct warehouse event list is empty or unsupported for this warehouse "
+                    "type; could not inspect raw event-name casing directly."
+                ),
+            )
+        )
+    else:
+        target_ev = selected_metric.event_name
+        has_exp_ev = EXPOSURE_EVENT_NAME in obs_names
+        has_target_ev = target_ev in obs_names
+        near_misses = [
+            n
+            for n in obs_names
+            if n != EXPOSURE_EVENT_NAME and n.lower() == target_ev.lower() and n != target_ev
+        ]
+        if has_exp_ev and has_target_ev:
+            checks.append(
+                CheckResult(
+                    name="canary_event_name_alignment",
+                    status=VerificationStatus.GREEN,
+                    summary=(
+                        f"Warehouse contains both '{EXPOSURE_EVENT_NAME}' and exact metric "
+                        f"event '{target_ev}'."
+                    ),
+                )
+            )
+        elif near_misses and not has_target_ev:
+            discrepancies.append(
+                CanaryDiscrepancy(
+                    category="event_name_mismatch",
+                    expected=target_ev,
+                    observed=near_misses[0],
+                    likely_cause=(
+                        f"Case-sensitive event mismatch in live warehouse: observed "
+                        f"'{near_misses[0]}' while metric '{selected_metric.metric_name}' "
+                        f"expects '{target_ev}'."
+                    ),
+                )
+            )
+            checks.append(
+                CheckResult(
+                    name="canary_event_name_alignment",
+                    status=VerificationStatus.RED,
+                    summary=(
+                        f"Warehouse recorded '{near_misses[0]}', which does not match metric "
+                        f"event '{target_ev}' case-sensitively."
+                    ),
+                )
+            )
+        else:
+            checks.append(
+                CheckResult(
+                    name="canary_event_name_alignment",
+                    status=VerificationStatus.YELLOW,
+                    summary=(
+                        f"Expected '{EXPOSURE_EVENT_NAME}' and '{target_ev}' in warehouse; "
+                        f"currently observed: {obs_names}."
+                    ),
+                )
+            )
+
+    # Check 4: Observed per-variant exposures & quarantine rate
+    obs_exposures: dict[str, int] = {}
+    if selected_metric and exp_view.results_accessible:
+        for row in selected_metric.variants:
+            if row.has_source_stats and row.exposures_n is not None:
+                obs_exposures[row.variant_key] = row.exposures_n
+    elif exp_view.exposures_by_variant:
+        obs_exposures.update(exp_view.exposures_by_variant)
+
+    if not obs_exposures:
+        checks.append(
+            CheckResult(
+                name="canary_exposures_attributed",
+                status=VerificationStatus.UNKNOWN,
+                summary=(
+                    "No computed variant exposure counts are available in Flagsmith yet "
+                    "(trigger exposures/results refresh in Flagsmith)."
+                ),
+            )
+        )
+    else:
+        missing_vars = [v for v in exp_view.configured_variants if obs_exposures.get(v, 0) <= 0]
+        quarantined = exp_view.excluded_quarantined_identities
+        total_exp = sum(obs_exposures.values())
+        if quarantined is not None and quarantined > 0 and total_exp > 0:
+            q_share = quarantined / (total_exp + quarantined)
+            discrepancies.append(
+                CanaryDiscrepancy(
+                    category="quarantined_identities",
+                    expected="0 multi-variant quarantined identities",
+                    observed=f"{quarantined} quarantined identities ({q_share * 100:.1f}%)",
+                    likely_cause=(
+                        "Identities received multiple distinct variant values during the "
+                        "experiment window and were quarantined by Flagsmith."
+                    ),
+                )
+            )
+            checks.append(
+                CheckResult(
+                    name="canary_exposures_attributed",
+                    status=(
+                        VerificationStatus.RED if q_share >= 0.05 else VerificationStatus.YELLOW
+                    ),
+                    summary=(
+                        f"Observed {obs_exposures}, with {quarantined} multi-variant "
+                        f"identities quarantined ({q_share * 100:.1f}%)."
+                    ),
+                )
+            )
+        elif missing_vars:
+            checks.append(
+                CheckResult(
+                    name="canary_exposures_attributed",
+                    status=VerificationStatus.YELLOW,
+                    summary=(
+                        f"Variant(s) {missing_vars} have 0 observed exposures in Flagsmith "
+                        f"(observed: {obs_exposures})."
+                    ),
+                )
+            )
+        elif quarantined is None:
+            checks.append(
+                CheckResult(
+                    name="canary_exposures_attributed",
+                    status=VerificationStatus.YELLOW,
+                    summary=(
+                        f"Exposures observed across all configured variants ({obs_exposures}), "
+                        "but Flagsmith's /exposures/ quarantine count has not been refreshed yet."
+                    ),
+                )
+            )
+        else:
+            checks.append(
+                CheckResult(
+                    name="canary_exposures_attributed",
+                    status=VerificationStatus.GREEN,
+                    summary=(
+                        f"Exposures observed across all configured variants ({obs_exposures}) "
+                        "with 0 quarantined multi-variant identities."
+                    ),
+                )
+            )
+
+    # Check 5: Post-exposure metric / conversion join evidence
+    obs_conversions: dict[str, int] = {}
+    if not exp_view.results_accessible or selected_metric is None:
+        checks.append(
+            CheckResult(
+                name="canary_conversions_attributed",
+                status=VerificationStatus.UNKNOWN,
+                summary=(
+                    "Cannot verify post-exposure conversion joins because Flagsmith experiment "
+                    "results are not accessible yet."
+                ),
+            )
+        )
+    else:
+        raw_sums = {
+            r.variant_key: r.raw_metric_sum
+            for r in selected_metric.variants
+            if r.has_source_stats and r.raw_metric_sum is not None
+        }
+        for r in selected_metric.variants:
+            if r.conversion_count is not None:
+                obs_conversions[r.variant_key] = r.conversion_count
+
+        total_joined_sum = sum(raw_sums.values())
+        if total_joined_sum <= 0:
+            ev_seen = (
+                selected_metric.event_name is not None and selected_metric.event_name in obs_names
+            )
+            if ev_seen:
+                discrepancies.append(
+                    CanaryDiscrepancy(
+                        category="identity_join_mismatch",
+                        expected=(
+                            f"> 0 post-exposure '{selected_metric.event_name}' events joined "
+                            "to exposed identities"
+                        ),
+                        observed="0 joined across all variants despite event existing in warehouse",
+                        likely_cause=(
+                            "Warehouse contains the metric event, yet 0 post-exposure events "
+                            "joined to enrolled identities (check SDK identifier consistency "
+                            "or timestamps relative to experiment started_at)."
+                        ),
+                    )
+                )
+            checks.append(
+                CheckResult(
+                    name="canary_conversions_attributed",
+                    status=VerificationStatus.YELLOW,
+                    summary=(
+                        f"Zero post-exposure values joined for metric "
+                        f"'{selected_metric.metric_name}' across variants ({raw_sums})."
+                    ),
+                )
+            )
+        else:
+            checks.append(
+                CheckResult(
+                    name="canary_conversions_attributed",
+                    status=VerificationStatus.GREEN,
+                    summary=(
+                        f"Flagsmith joined positive post-exposure '{selected_metric.metric_name}' "
+                        f"({selected_metric.aggregation}) totals to enrolled variants ({raw_sums})."
+                    ),
+                )
+            )
+
+    overall = aggregate_status(c.effective_status for c in checks)
+    attr_verified = any(
+        c.name == "canary_exposures_attributed" and c.status is VerificationStatus.GREEN
+        for c in checks
+    ) and any(
+        c.name == "canary_conversions_attributed" and c.status is VerificationStatus.GREEN
+        for c in checks
+    )
+    summary = f"Real experiment evidence inspection ({overall.value}): " + (
+        "Exposures, warehouse event names, and post-exposure metric joins observed across "
+        "configured variants."
+        if overall is VerificationStatus.GREEN
+        else discrepancies[0].likely_cause
+        if discrepancies
+        else "Partial or uncomputed live telemetry evidence; review checks below."
+    )
+
+    return CanaryReport(
+        mode=ExecutionMode.OBSERVATIONAL_EVIDENCE,
+        status=overall,
+        spec=spec,
+        summary=summary,
+        target_environment_name=environment_name,
+        writes_synthetic_events=False,
+        attribution_verified=attr_verified,
+        events_generated=0,
+        events_accepted=0,
+        events_rejected=0,
+        expected_exposures={},
+        observed_exposures=obs_exposures,
+        expected_conversions={},
+        observed_attributed_conversions=obs_conversions,
+        observed_event_names=obs_names,
+        discrepancies=discrepancies,
+        limitations=limitations,
         checks=checks,
     )

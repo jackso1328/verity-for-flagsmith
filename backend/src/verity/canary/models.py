@@ -22,14 +22,18 @@ class FaultMode(StrEnum):
 
 
 class ExecutionMode(StrEnum):
-    """Where Canary traffic was sent and verified.
+    """How pipeline verification was executed.
 
-    LIVE_FLAGSMITH      Sent to a configured self-hosted Flagsmith instance over HTTP.
-    SANDBOX_SIMULATION  Evaluated locally against Flagsmith's verified ingestion/join contract
-                        (never claims connectivity to a live Flagsmith server).
+    LIVE_FLAGSMITH          Mode 1: Synthetic events posted to a dedicated non-production
+                            Flagsmith test environment over HTTP (`/api/v1/events/`).
+    OBSERVATIONAL_EVIDENCE  Mode 2: Read-only inspection of actual experiment exposures,
+                            metric definitions, warehouse events, and computed results.
+    SANDBOX_SIMULATION      Offline Demo simulation against Flagsmith's verified ingestion
+                            and join rules (never claims live connectivity).
     """
 
     LIVE_FLAGSMITH = "live_flagsmith"
+    OBSERVATIONAL_EVIDENCE = "observational_evidence"
     SANDBOX_SIMULATION = "sandbox_simulation"
 
 
@@ -77,7 +81,7 @@ class SyntheticEvent(BaseModel):
 
 
 class CanaryDiscrepancy(BaseModel):
-    """Structured mismatch between expected ground-truth telemetry and observed telemetry."""
+    """Structured mismatch between expected telemetry and observed telemetry."""
 
     category: Literal[
         "event_name_mismatch",
@@ -85,6 +89,8 @@ class CanaryDiscrepancy(BaseModel):
         "conversion_loss",
         "identity_join_mismatch",
         "ingestion_rejection",
+        "unkeyed_variants",
+        "quarantined_identities",
     ]
     expected: str
     observed: str
@@ -92,20 +98,25 @@ class CanaryDiscrepancy(BaseModel):
 
 
 class CanaryReport(BaseModel):
-    """Diagnostic report from a Ground-Truth Canary run."""
+    """Diagnostic report from a Ground-Truth Canary or Real Evidence Inspection run."""
 
     mode: ExecutionMode
     status: VerificationStatus
     spec: CanarySpec
     summary: str
+    target_environment_name: str | None = None
+    writes_synthetic_events: bool = False
+    attribution_verified: bool = False
     events_generated: int = Field(ge=0)
     events_accepted: int = Field(ge=0)
     events_rejected: int = Field(ge=0)
+    emitted_event_counts: dict[str, int] = Field(default_factory=dict)
     expected_exposures: dict[str, int]
     observed_exposures: dict[str, int]
     expected_conversions: dict[str, int]
     observed_attributed_conversions: dict[str, int]
     observed_event_names: list[str] = Field(default_factory=list)
     discrepancies: list[CanaryDiscrepancy] = Field(default_factory=list)
+    limitations: list[str] = Field(default_factory=list)
     checks: list[CheckResult] = Field(default_factory=list)
     generated_at: datetime = Field(default_factory=lambda: datetime.now(UTC))

@@ -32,6 +32,10 @@ class VerityVerdictReport(BaseModel):
     headline: str
     explanation: str
     recommendation: str
+    passed_checks: list[str] = Field(default_factory=list)
+    failed_checks: list[str] = Field(default_factory=list)
+    warning_checks: list[str] = Field(default_factory=list)
+    unknown_checks: list[str] = Field(default_factory=list)
     canary: CanaryReport
     peek_guard: PeekDecisionReport
     checks: list[CheckResult]
@@ -44,7 +48,11 @@ def combine_verdict(
     *,
     extra_checks: list[CheckResult] | None = None,
 ) -> VerityVerdictReport:
-    """Combine independent Canary and Peek Guard findings into a single Verity verdict."""
+    """Combine independent Canary and Peek Guard findings into a single Verity verdict.
+
+    Precedence: RED > UNKNOWN > YELLOW > GREEN.
+    No required check is ever ignored, and optional warnings are surfaced explicitly.
+    """
     pillar_checks = [
         CheckResult(
             name="pillar_canary_pipeline",
@@ -58,7 +66,18 @@ def combine_verdict(
         ),
         *(extra_checks or []),
     ]
-    overall = aggregate_status(c.effective_status for c in pillar_checks)
+    all_checks = [*pillar_checks, *canary.checks, *peek_guard.checks]
+    overall = aggregate_status(c.effective_status for c in all_checks)
+
+    passed = [c.name for c in all_checks if c.status is VerificationStatus.GREEN]
+    failed = [c.name for c in all_checks if c.status is VerificationStatus.RED]
+    warnings = [c.name for c in all_checks if c.status is VerificationStatus.YELLOW]
+    unknowns = [c.name for c in all_checks if c.status is VerificationStatus.UNKNOWN]
+    optional_warnings = [
+        f"{c.name}: {c.summary}"
+        for c in all_checks
+        if not c.required and c.effective_status is VerificationStatus.YELLOW
+    ]
 
     if overall is VerificationStatus.RED:
         if canary.status is VerificationStatus.RED:
@@ -77,22 +96,34 @@ def combine_verdict(
             explanation = peek_guard.headline
             recommendation = peek_guard.recommendation
     elif overall is VerificationStatus.UNKNOWN:
-        headline = "UNVERIFIED — Required Flagsmith data source could not be checked"
+        headline = "UNVERIFIED — Required Flagsmith data source or policy could not be checked"
         explanation = (
-            "One or more required live checks returned UNKNOWN (missing config or unreachable "
-            "self-hosted Flagsmith instance). Missing evidence never produces GREEN."
+            f"Required check(s) returned UNKNOWN ({', '.join(unknowns)}). "
+            "Missing or unverified evidence never produces GREEN."
         )
         recommendation = (
-            "Configure VERITY_FLAGSMITH_* environment variables and ensure your self-hosted "
-            "Flagsmith server is reachable, or explicitly run `--mode sandbox` for offline testing."
+            "Verify Flagsmith connectivity, ensure experiment results are computed, and supply "
+            "your planned sample horizon and look schedule (or use Demo Mode offline)."
         )
     elif overall is VerificationStatus.YELLOW:
-        headline = "WAIT — Pipeline healthy, but experiment is not cleared for rollout"
-        explanation = (
-            "Ground-Truth Canary confirmed synthetic telemetry is flowing accurately, "
-            "but Peek Guard flagged decision-safety risk under repeated or premature inspection."
-        )
-        recommendation = peek_guard.recommendation
+        if canary.status is VerificationStatus.YELLOW:
+            headline = "PARTIAL VERIFICATION — Attribution or stopping criteria incomplete"
+            explanation = (
+                f"Pipeline status is YELLOW ({canary.summary}) and Peek Guard status is "
+                f"{peek_guard.status.value} ({peek_guard.headline})."
+            )
+            recommendation = (
+                "Verify per-variant exposure and conversion attribution (Mode 2 live experiment "
+                f"evidence) and satisfy Peek Guard criteria: {peek_guard.recommendation}"
+            )
+        else:
+            headline = "WAIT — Pipeline verified, but experiment is not cleared for rollout"
+            explanation = (
+                "Pipeline telemetry checks passed, "
+                "but Peek Guard flagged decision-safety risk under repeated or premature "
+                "inspection."
+            )
+            recommendation = peek_guard.recommendation
     else:
         headline = "CLEARED — Pipeline verified and statistical stopping criteria met"
         explanation = (
@@ -104,6 +135,9 @@ def combine_verdict(
             "automatically; review and roll out in Flagsmith when ready."
         )
 
+    if optional_warnings:
+        recommendation = f"{recommendation} (Advisory warning: {'; '.join(optional_warnings)})"
+
     return VerityVerdictReport(
         experiment_name=peek_guard.experiment_name,
         mode=canary.mode,
@@ -111,14 +145,18 @@ def combine_verdict(
         headline=headline,
         explanation=explanation,
         recommendation=recommendation,
+        passed_checks=passed,
+        failed_checks=failed,
+        warning_checks=warnings,
+        unknown_checks=unknowns,
         canary=canary,
         peek_guard=peek_guard,
-        checks=[*pillar_checks, *canary.checks, *peek_guard.checks],
+        checks=all_checks,
     )
 
 
 class ScenarioPreset(BaseModel):
-    """Named interactive scenario for CLI demos, CI gate examples, and the dashboard."""
+    """Named interactive scenario for CLI demos, CI gate examples, and the Demo workspace."""
 
     id: str
     title: str

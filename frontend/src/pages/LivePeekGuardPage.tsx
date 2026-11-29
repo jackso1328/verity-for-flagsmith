@@ -1,9 +1,9 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import {
   AlertCircle,
+  AlertTriangle,
   BarChart3,
   CheckCircle2,
-  Download,
   FlaskConical,
   Info,
   Loader2,
@@ -22,6 +22,7 @@ import type {
   ExperimentDecisionInput,
   LiveExperimentDataView,
   LiveNavPage,
+  LivePeekEvaluateRequest,
   PeekDecisionReport,
   PeekSimulationConfig,
   PeekSimulationResult,
@@ -53,10 +54,16 @@ const POLICY_DESCRIPTIONS: Record<
 };
 
 interface LivePeekGuardPageProps {
+  projectName: string | null;
+  environmentName: string | null;
   experimentData: LiveExperimentDataView | null;
-  decisionInput: ExperimentDecisionInput;
-  onChangeDecisionInput: (inp: ExperimentDecisionInput) => void;
-  onAnalyzeExperiment: (overrideInput?: ExperimentDecisionInput) => void;
+  onSelectMetric: (metricId: number) => void;
+  onEvaluateLivePeek: (req: LivePeekEvaluateRequest) => void;
+
+  manualInput: ExperimentDecisionInput;
+  onChangeManualInput: (inp: ExperimentDecisionInput) => void;
+  onEvaluateManualFallback: () => void;
+
   decisionReport: PeekDecisionReport | null;
   decisionLoading: boolean;
 
@@ -70,10 +77,14 @@ interface LivePeekGuardPageProps {
 }
 
 export function LivePeekGuardPage({
+  projectName,
+  environmentName,
   experimentData,
-  decisionInput,
-  onChangeDecisionInput,
-  onAnalyzeExperiment,
+  onSelectMetric,
+  onEvaluateLivePeek,
+  manualInput,
+  onChangeManualInput,
+  onEvaluateManualFallback,
   decisionReport,
   decisionLoading,
   simConfig,
@@ -83,59 +94,15 @@ export function LivePeekGuardPage({
   simLoading,
   onNavigateLive,
 }: LivePeekGuardPageProps) {
-  const [dataOrigin, setDataOrigin] = useState<"live_flagsmith" | "manual">(
-    experimentData?.can_populate_peek_guard ? "live_flagsmith" : "manual",
+  const [plannedN, setPlannedN] = useState(2500);
+  const [plannedLooks, setPlannedLooks] = useState(5);
+  const [nominalAlpha, setNominalAlpha] = useState(0.05);
+  const [showManualFallback, setShowManualFallback] = useState(false);
+
+  const selectedMetric = experimentData?.selected_metric ?? null;
+  const isLiveCompatible = Boolean(
+    experimentData?.results_accessible && selectedMetric?.peek_guard_compatible,
   );
-
-  useEffect(() => {
-    if (
-      experimentData?.can_populate_peek_guard &&
-      experimentData.mapped_control_visitors !== null &&
-      experimentData.mapped_control_conversions !== null &&
-      experimentData.mapped_treatment_visitors !== null &&
-      experimentData.mapped_treatment_conversions !== null
-    ) {
-      const nextInput: ExperimentDecisionInput = {
-        ...decisionInput,
-        experiment_name: experimentData.name,
-        control_visitors: experimentData.mapped_control_visitors,
-        control_conversions: experimentData.mapped_control_conversions,
-        treatment_visitors: experimentData.mapped_treatment_visitors,
-        treatment_conversions: experimentData.mapped_treatment_conversions,
-        reported_win_probability: experimentData.mapped_reported_win_prob,
-      };
-      onChangeDecisionInput(nextInput);
-      setDataOrigin("live_flagsmith");
-    } else {
-      setDataOrigin("manual");
-    }
-    // Sync when selected experiment data changes
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [experimentData?.experiment_id, experimentData?.can_populate_peek_guard]);
-
-  function handleReloadLiveCounts() {
-    if (
-      !experimentData?.can_populate_peek_guard ||
-      experimentData.mapped_control_visitors === null ||
-      experimentData.mapped_control_conversions === null ||
-      experimentData.mapped_treatment_visitors === null ||
-      experimentData.mapped_treatment_conversions === null
-    ) {
-      return;
-    }
-    const synced: ExperimentDecisionInput = {
-      ...decisionInput,
-      experiment_name: experimentData.name,
-      control_visitors: experimentData.mapped_control_visitors,
-      control_conversions: experimentData.mapped_control_conversions,
-      treatment_visitors: experimentData.mapped_treatment_visitors,
-      treatment_conversions: experimentData.mapped_treatment_conversions,
-      reported_win_probability: experimentData.mapped_reported_win_prob,
-    };
-    onChangeDecisionInput(synced);
-    setDataOrigin("live_flagsmith");
-    onAnalyzeExperiment(synced);
-  }
 
   const policies: PolicyResult[] = simResult
     ? [
@@ -153,11 +120,6 @@ export function LivePeekGuardPage({
       )
     : 0.3;
 
-  const minCurrentArmVisitors = Math.min(
-    decisionInput.control_visitors,
-    decisionInput.treatment_visitors,
-  );
-
   return (
     <>
       <PageHeader
@@ -168,357 +130,525 @@ export function LivePeekGuardPage({
           </>
         }
         title="Peek Guard"
-        subtitle="Evaluate real Flagsmith experiment counts for Sample Ratio Mismatch and peeking risk, or use explicit manual snapshot fallback when results are uncomputed."
+        subtitle="Validate metric compatibility, check Sample Ratio Mismatch, and evaluate optional-stopping discipline on real Flagsmith experiment counts."
       />
 
-      {/* Live Experiment Data Source Status */}
-      {!experimentData ? (
-        <div className="context-banner sandbox">
-          <AlertCircle size={16} />
-          <div>
-            <strong>No live experiment selected:</strong> Select an experiment on
-            the <strong>Experiments</strong> page to load live Flagsmith counts,
-            or evaluate a manual snapshot below.
-            <div style={{ marginTop: 8 }}>
-              <button
-                type="button"
-                className="btn btn-sm"
-                onClick={() => onNavigateLive("live_experiments")}
-              >
-                <FlaskConical size={14} />
-                <span>Select experiment</span>
-              </button>
-            </div>
-          </div>
-        </div>
-      ) : experimentData.can_populate_peek_guard ? (
-        <div
-          className="context-banner"
-          style={{
-            background: "var(--green-bg)",
-            borderColor: "var(--green-border)",
-            color: "var(--green-text)",
-          }}
-        >
-          <CheckCircle2 size={16} />
-          <div
-            style={{
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "space-between",
-              width: "100%",
-              gap: 12,
-              flexWrap: "wrap",
-            }}
-          >
-            <div>
-              <strong>
-                Live Flagsmith results loaded for{" "}
-                <span className="mono">{experimentData.name}</span>:
-              </strong>{" "}
-              Control {experimentData.mapped_control_visitors?.toLocaleString()}{" "}
-              visitors ({experimentData.mapped_control_conversions} conversions)
-              · Treatment{" "}
-              {experimentData.mapped_treatment_visitors?.toLocaleString()}{" "}
-              visitors ({experimentData.mapped_treatment_conversions}{" "}
-              conversions).
-            </div>
-            <button
-              type="button"
-              className="btn btn-sm"
-              onClick={handleReloadLiveCounts}
-            >
-              <Download size={14} />
-              <span>Sync &amp; evaluate live counts</span>
-            </button>
-          </div>
-        </div>
-      ) : (
-        <div className="context-banner sandbox">
-          <AlertCircle size={16} />
-          <div>
-            <strong>
-              Experiment results not accessible for{" "}
-              <span className="mono">{experimentData.name}</span>
-            </strong>
-            <div style={{ marginTop: 4 }}>
-              {experimentData.results_unavailable_reason ??
-                "Flagsmith has not returned computed visitor and conversion counts for this experiment."}
-            </div>
-            {experimentData.missing_data_source && (
-              <div style={{ marginTop: 4 }}>
-                <strong>Missing data source:</strong>{" "}
-                {experimentData.missing_data_source}
-              </div>
-            )}
-            <div style={{ marginTop: 6 }}>
-              Verity never invents live numbers. Use the{" "}
-              <strong>Manual experiment snapshot fallback</strong> below if you
-              want to test specific visitor and conversion counts manually.
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Snapshot Evaluation (Live-populated or Manual Fallback) */}
+      {/* Context & Metric Validation Card */}
       <SectionCard
-        title={
-          dataOrigin === "live_flagsmith"
-            ? `Evaluate live experiment (${decisionInput.experiment_name})`
-            : "Manual experiment snapshot fallback"
-        }
-        description={
-          dataOrigin === "live_flagsmith"
-            ? "Visitor and conversion counts below were populated from Flagsmith's stored results endpoint. Set your planned sample horizon and number of interim looks."
-            : "Explicit manual entry fallback — counts below are user-supplied, not read from Flagsmith."
-        }
-        action={
-          <StatusBadge
-            status={dataOrigin === "live_flagsmith" ? "GREEN" : "YELLOW"}
-            label={
-              dataOrigin === "live_flagsmith"
-                ? "Live Flagsmith data"
-                : "Manual fallback"
-            }
-          />
-        }
+        title="Selected Flagsmith experiment & metric validation"
+        description="Peek Guard validates metric aggregation before running two-proportion statistical checks, and separates Flagsmith's Bayesian inference from Verity's frequentist stopping analysis."
       >
-        <div style={{ display: "flex", flexDirection: "column", gap: 20 }}>
-          <div className="form-grid-3">
-            <div className="form-group-card">
-              <h3 className="form-group-title">
-                <span>Control group</span>
-                <span
-                  style={{
-                    fontSize: 12,
-                    fontWeight: 500,
-                    color: "var(--text-secondary)",
-                  }}
-                >
-                  {decisionInput.control_visitors > 0
-                    ? `${((decisionInput.control_conversions / decisionInput.control_visitors) * 100).toFixed(2)}%`
-                    : ""}
-                </span>
-              </h3>
-              <FormField id="live-dec-ctrl-vis" label="Visitors">
-                <input
-                  id="live-dec-ctrl-vis"
-                  type="number"
-                  min={1}
-                  className="form-input"
-                  value={decisionInput.control_visitors}
-                  onChange={(e) => {
-                    setDataOrigin("manual");
-                    onChangeDecisionInput({
-                      ...decisionInput,
-                      control_visitors: Math.max(
-                        1,
-                        Number(e.target.value) || 1,
-                      ),
-                    });
-                  }}
-                />
-              </FormField>
-              <FormField id="live-dec-ctrl-conv" label="Conversions">
-                <input
-                  id="live-dec-ctrl-conv"
-                  type="number"
-                  min={0}
-                  className="form-input"
-                  value={decisionInput.control_conversions}
-                  onChange={(e) => {
-                    setDataOrigin("manual");
-                    onChangeDecisionInput({
-                      ...decisionInput,
-                      control_conversions: Math.max(
-                        0,
-                        Number(e.target.value) || 0,
-                      ),
-                    });
-                  }}
-                />
-              </FormField>
+        <div style={{ display: "flex", flexDirection: "column", gap: 18 }}>
+          <div className="kv-grid">
+            <div className="kv-item">
+              <span className="kv-label">Project / Environment</span>
+              <span className="kv-value">
+                {projectName ?? "Project"} / {environmentName ?? "Environment"}
+              </span>
+              <span className="kv-sub">Retrieved from Flagsmith</span>
             </div>
-
-            <div className="form-group-card">
-              <h3 className="form-group-title">
-                <span>Treatment group</span>
-                <span
-                  style={{
-                    fontSize: 12,
-                    fontWeight: 500,
-                    color: "var(--text-secondary)",
-                  }}
-                >
-                  {decisionInput.treatment_visitors > 0
-                    ? `${((decisionInput.treatment_conversions / decisionInput.treatment_visitors) * 100).toFixed(2)}%`
-                    : ""}
-                </span>
-              </h3>
-              <FormField id="live-dec-trt-vis" label="Visitors">
-                <input
-                  id="live-dec-trt-vis"
-                  type="number"
-                  min={1}
-                  className="form-input"
-                  value={decisionInput.treatment_visitors}
-                  onChange={(e) => {
-                    setDataOrigin("manual");
-                    onChangeDecisionInput({
-                      ...decisionInput,
-                      treatment_visitors: Math.max(
-                        1,
-                        Number(e.target.value) || 1,
-                      ),
-                    });
-                  }}
-                />
-              </FormField>
-              <FormField id="live-dec-trt-conv" label="Conversions">
-                <input
-                  id="live-dec-trt-conv"
-                  type="number"
-                  min={0}
-                  className="form-input"
-                  value={decisionInput.treatment_conversions}
-                  onChange={(e) => {
-                    setDataOrigin("manual");
-                    onChangeDecisionInput({
-                      ...decisionInput,
-                      treatment_conversions: Math.max(
-                        0,
-                        Number(e.target.value) || 0,
-                      ),
-                    });
-                  }}
-                />
-              </FormField>
+            <div className="kv-item">
+              <span className="kv-label">Selected experiment</span>
+              <span className="kv-value mono">
+                {experimentData?.name ?? "None selected"}
+              </span>
+              <span className="kv-sub">
+                {experimentData
+                  ? `Status: ${experimentData.status}`
+                  : "Select on Experiments page"}
+              </span>
             </div>
+            <div className="kv-item">
+              <span className="kv-label">Selected metric</span>
+              <span className="kv-value mono">
+                {selectedMetric
+                  ? `${selectedMetric.metric_name} (${selectedMetric.aggregation})`
+                  : "None"}
+              </span>
+              <span className="kv-sub">
+                Event: <span className="mono">{selectedMetric?.event_name ?? "unexposed"}</span>
+              </span>
+            </div>
+            <div className="kv-item">
+              <span className="kv-label">Compared variants</span>
+              <span className="kv-value mono">
+                control vs {selectedMetric?.selected_treatment_key ?? "—"}
+              </span>
+              <span className="kv-sub">
+                {selectedMetric?.expected_treatment_traffic_share !== null &&
+                selectedMetric?.expected_treatment_traffic_share !== undefined
+                  ? `Expected treatment share: ${(selectedMetric.expected_treatment_traffic_share * 100).toFixed(1)}%`
+                  : "Rollout share unavailable"}
+              </span>
+            </div>
+          </div>
 
-            <div className="form-group-card">
-              <h3 className="form-group-title">
-                <span>Decision policy</span>
-              </h3>
+          {experimentData && experimentData.metric_views.length > 1 && (
+            <FormField
+              id="peek-metric-selector"
+              label="Switch attached Flagsmith metric"
+            >
+              <select
+                id="peek-metric-selector"
+                className="form-select"
+                value={experimentData.selected_metric_id ?? ""}
+                onChange={(e) => {
+                  const id = Number(e.target.value);
+                  if (id) onSelectMetric(id);
+                }}
+              >
+                {experimentData.metric_views.map((mv) => (
+                  <option key={mv.metric_id} value={mv.metric_id}>
+                    {mv.metric_name} ({mv.aggregation}) —{" "}
+                    {mv.peek_guard_compatible ? "Compatible" : "Unsupported"}
+                  </option>
+                ))}
+              </select>
+            </FormField>
+          )}
+
+          {!experimentData ? (
+            <div className="context-banner sandbox">
+              <AlertCircle size={16} />
+              <div>
+                <strong>No live experiment selected:</strong> Choose an
+                experiment on the <strong>Experiments</strong> page to inspect
+                live Flagsmith data.
+                <div style={{ marginTop: 8 }}>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => onNavigateLive("live_experiments")}
+                  >
+                    <FlaskConical size={14} />
+                    <span>Open Experiments</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          ) : !experimentData.results_accessible ? (
+            <div className="context-banner sandbox">
+              <AlertCircle size={16} />
+              <div>
+                <strong>
+                  Experiment results not accessible for{" "}
+                  <span className="mono">{experimentData.name}</span>
+                </strong>
+                <div style={{ marginTop: 4 }}>
+                  {experimentData.results_unavailable_reason}
+                </div>
+                <div style={{ marginTop: 6 }}>
+                  Verity never invents missing counts. Trigger a results refresh
+                  in Flagsmith once events arrive, or toggle the explicit manual
+                  fallback below.
+                </div>
+              </div>
+            </div>
+          ) : selectedMetric && !selectedMetric.peek_guard_compatible ? (
+            <div className="failure-callout">
+              <div className="failure-callout-title">
+                <AlertTriangle size={16} />
+                <span>
+                  Metric not supported by Peek Guard binomial analysis
+                </span>
+              </div>
+              <div className="failure-callout-body">
+                {selectedMetric.compatibility_explanation} Verity refuses to run
+                an invalid conversion-proportion analysis on unsupported or
+                incomplete metric data.
+              </div>
+            </div>
+          ) : (
+            selectedMetric && (
+              <div
+                className="context-banner"
+                style={{
+                  background: "var(--green-bg)",
+                  borderColor: "var(--green-border)",
+                  color: "var(--green-text)",
+                }}
+              >
+                <CheckCircle2 size={16} />
+                <div>
+                  <strong>
+                    Validated live occurrence data (retrieved directly from
+                    Flagsmith):
+                  </strong>{" "}
+                  Control{" "}
+                  {selectedMetric.mapped_control_visitors?.toLocaleString()}{" "}
+                  visitors ({selectedMetric.mapped_control_conversions}{" "}
+                  conversions) vs{" "}
+                  <span className="mono">
+                    {selectedMetric.selected_treatment_key}
+                  </span>{" "}
+                  {selectedMetric.mapped_treatment_visitors?.toLocaleString()}{" "}
+                  visitors ({selectedMetric.mapped_treatment_conversions}{" "}
+                  conversions).
+                  {selectedMetric.mapped_bayesian_win_prob !== null && (
+                    <>
+                      {" "}
+                      Flagsmith Bayesian chance-to-win:{" "}
+                      <strong>
+                        {(
+                          selectedMetric.mapped_bayesian_win_prob * 100
+                        ).toFixed(1)}
+                        %
+                      </strong>{" "}
+                      (Bayesian posterior probability, distinct from frequentist
+                      p-values).
+                    </>
+                  )}
+                </div>
+              </div>
+            )
+          )}
+        </div>
+      </SectionCard>
+
+      {/* Live Peek Guard Policy Form (ONLY enabled when live metric is validated compatible!) */}
+      {isLiveCompatible && selectedMetric && (
+        <SectionCard
+          title="Supply stopping policy for live Flagsmith evaluation"
+          description="Flagsmith's API does not store planned sample horizons or interim look counts. Supply your team's operating policy below to evaluate the live counts above."
+          action={
+            <StatusBadge
+              status="GREEN"
+              label="Counts: Flagsmith · Policy: User-supplied"
+              size="sm"
+            />
+          }
+        >
+          <div style={{ display: "flex", flexDirection: "column", gap: 18 }}>
+            <div className="form-grid-3">
               <FormField
-                id="live-dec-planned-n"
-                label="Planned visitors per arm"
-                hint="Target sample size before calling a winner."
+                id="live-pol-n"
+                label="Planned visitors per arm (user policy)"
+                hint="Target sample size per variant before declaring a winner."
               >
                 <input
-                  id="live-dec-planned-n"
+                  id="live-pol-n"
                   type="number"
                   min={10}
                   className="form-input"
-                  value={decisionInput.planned_n_per_arm}
+                  value={plannedN}
                   onChange={(e) =>
-                    onChangeDecisionInput({
-                      ...decisionInput,
-                      planned_n_per_arm: Math.max(
-                        10,
-                        Number(e.target.value) || 2500,
-                      ),
-                    })
+                    setPlannedN(Math.max(10, Number(e.target.value) || 1000))
                   }
                 />
               </FormField>
+
               <FormField
-                id="live-dec-looks"
-                label="Planned interim looks"
-                hint="Number of times results are inspected."
+                id="live-pol-looks"
+                label="Planned interim looks (user policy)"
+                hint="Total scheduled inspections across the experiment."
               >
                 <input
-                  id="live-dec-looks"
+                  id="live-pol-looks"
                   type="number"
                   min={1}
                   max={1000}
                   className="form-input"
-                  value={decisionInput.looks_performed}
+                  value={plannedLooks}
                   onChange={(e) =>
-                    onChangeDecisionInput({
-                      ...decisionInput,
-                      looks_performed: Math.max(1, Number(e.target.value) || 1),
-                    })
+                    setPlannedLooks(Math.max(1, Number(e.target.value) || 5))
+                  }
+                />
+              </FormField>
+
+              <FormField
+                id="live-pol-alpha"
+                label="Nominal one-sided alpha"
+                hint="Frequentist family-wise significance target (default 0.05)."
+              >
+                <input
+                  id="live-pol-alpha"
+                  type="number"
+                  step="0.01"
+                  min={0.005}
+                  max={0.25}
+                  className="form-input"
+                  value={nominalAlpha}
+                  onChange={(e) =>
+                    setNominalAlpha(Number(e.target.value) || 0.05)
                   }
                 />
               </FormField>
             </div>
-          </div>
 
-          <div>
-            <button
-              type="button"
-              className="btn btn-primary"
-              onClick={() => onAnalyzeExperiment()}
-              disabled={decisionLoading}
-            >
-              {decisionLoading ? (
-                <Loader2 size={16} className="spin" />
-              ) : (
-                <Play size={16} />
-              )}
-              <span>
-                {decisionLoading
-                  ? "Evaluating snapshot..."
-                  : dataOrigin === "live_flagsmith"
-                    ? "Evaluate live Flagsmith counts"
-                    : "Evaluate manual snapshot"}
-              </span>
-            </button>
+            <div>
+              <button
+                type="button"
+                className="btn btn-primary"
+                disabled={decisionLoading}
+                onClick={() =>
+                  onEvaluateLivePeek({
+                    planned_n_per_arm: plannedN,
+                    looks_performed: plannedLooks,
+                    nominal_alpha: nominalAlpha,
+                  })
+                }
+              >
+                {decisionLoading ? (
+                  <Loader2 size={16} className="spin" />
+                ) : (
+                  <Play size={16} />
+                )}
+                <span>
+                  {decisionLoading
+                    ? "Evaluating live experiment..."
+                    : "Evaluate live Flagsmith experiment"}
+                </span>
+              </button>
+            </div>
           </div>
-        </div>
+        </SectionCard>
+      )}
+
+      {/* Optional Manual Fallback (Clearly separated & never labeled as live evidence!) */}
+      <SectionCard
+        title="Manual snapshot calculator (fallback — user-supplied counts)"
+        description="Optional standalone calculator when Flagsmith results have not been computed yet. Results from manual entry are never persisted as live Flagsmith verification."
+        action={
+          <button
+            type="button"
+            className="btn btn-sm"
+            onClick={() => setShowManualFallback((v) => !v)}
+          >
+            {showManualFallback ? "Hide manual calculator" : "Open manual calculator"}
+          </button>
+        }
+      >
+        {!showManualFallback ? (
+          <div style={{ fontSize: 13, color: "var(--text-secondary)" }}>
+            Manual entry is collapsed by default so user-typed numbers are never
+            mistaken for live Flagsmith telemetry.
+          </div>
+        ) : (
+          <div style={{ display: "flex", flexDirection: "column", gap: 18 }}>
+            <div className="context-banner sandbox">
+              <Info size={16} />
+              <div>
+                <strong>User-supplied manual snapshot:</strong> Numbers entered
+                here are not read from Flagsmith and do not update Live Overview
+                verification status.
+              </div>
+            </div>
+            <div className="form-grid-3">
+              <div className="form-group-card">
+                <h3 className="form-group-title">Control (manual)</h3>
+                <FormField id="man-c-vis" label="Visitors">
+                  <input
+                    id="man-c-vis"
+                    type="number"
+                    min={1}
+                    className="form-input"
+                    value={manualInput.control_visitors}
+                    onChange={(e) =>
+                      onChangeManualInput({
+                        ...manualInput,
+                        control_visitors: Math.max(
+                          1,
+                          Number(e.target.value) || 1,
+                        ),
+                      })
+                    }
+                  />
+                </FormField>
+                <FormField id="man-c-conv" label="Conversions">
+                  <input
+                    id="man-c-conv"
+                    type="number"
+                    min={0}
+                    className="form-input"
+                    value={manualInput.control_conversions}
+                    onChange={(e) =>
+                      onChangeManualInput({
+                        ...manualInput,
+                        control_conversions: Math.max(
+                          0,
+                          Number(e.target.value) || 0,
+                        ),
+                      })
+                    }
+                  />
+                </FormField>
+              </div>
+
+              <div className="form-group-card">
+                <h3 className="form-group-title">Treatment (manual)</h3>
+                <FormField id="man-t-vis" label="Visitors">
+                  <input
+                    id="man-t-vis"
+                    type="number"
+                    min={1}
+                    className="form-input"
+                    value={manualInput.treatment_visitors}
+                    onChange={(e) =>
+                      onChangeManualInput({
+                        ...manualInput,
+                        treatment_visitors: Math.max(
+                          1,
+                          Number(e.target.value) || 1,
+                        ),
+                      })
+                    }
+                  />
+                </FormField>
+                <FormField id="man-t-conv" label="Conversions">
+                  <input
+                    id="man-t-conv"
+                    type="number"
+                    min={0}
+                    className="form-input"
+                    value={manualInput.treatment_conversions}
+                    onChange={(e) =>
+                      onChangeManualInput({
+                        ...manualInput,
+                        treatment_conversions: Math.max(
+                          0,
+                          Number(e.target.value) || 0,
+                        ),
+                      })
+                    }
+                  />
+                </FormField>
+              </div>
+
+              <div className="form-group-card">
+                <h3 className="form-group-title">Policy (manual)</h3>
+                <FormField id="man-plan-n" label="Planned visitors per arm">
+                  <input
+                    id="man-plan-n"
+                    type="number"
+                    min={10}
+                    className="form-input"
+                    value={manualInput.planned_n_per_arm}
+                    onChange={(e) =>
+                      onChangeManualInput({
+                        ...manualInput,
+                        planned_n_per_arm: Math.max(
+                          10,
+                          Number(e.target.value) || 1000,
+                        ),
+                      })
+                    }
+                  />
+                </FormField>
+                <FormField id="man-looks" label="Interim looks">
+                  <input
+                    id="man-looks"
+                    type="number"
+                    min={1}
+                    className="form-input"
+                    value={manualInput.looks_performed}
+                    onChange={(e) =>
+                      onChangeManualInput({
+                        ...manualInput,
+                        looks_performed: Math.max(
+                          1,
+                          Number(e.target.value) || 1,
+                        ),
+                      })
+                    }
+                  />
+                </FormField>
+              </div>
+            </div>
+
+            <div>
+              <button
+                type="button"
+                className="btn"
+                disabled={decisionLoading}
+                onClick={onEvaluateManualFallback}
+              >
+                <span>Evaluate manual snapshot</span>
+              </button>
+            </div>
+          </div>
+        )}
       </SectionCard>
 
+      {/* Peek Guard Decision Report */}
       {decisionLoading && !decisionReport ? (
-        <LoadingState message="Evaluating experiment decision safety..." />
+        <LoadingState message="Evaluating statistical decision safety..." />
       ) : decisionReport ? (
         <>
           <VerdictCard
             status={decisionReport.status}
             headline={decisionReport.headline}
-            explanation={`Control converted at ${(decisionReport.control_rate * 100).toFixed(2)}% vs Treatment at ${(decisionReport.treatment_rate * 100).toFixed(2)}%${decisionReport.relative_lift_pct !== null ? ` (${decisionReport.relative_lift_pct >= 0 ? "+" : ""}${decisionReport.relative_lift_pct.toFixed(1)}% relative change)` : ""}.`}
+            explanation={`Counts provenance: ${decisionReport.data_provenance === "flagsmith_api" ? "Retrieved directly from Flagsmith" : "Manual user input"} · Policy provenance: ${decisionReport.policy_provenance === "user_supplied" ? "User-supplied stopping policy" : "Unconfigured"}. Control ${(decisionReport.control_rate * 100).toFixed(2)}% vs Treatment ${(decisionReport.treatment_rate * 100).toFixed(2)}%.`}
             recommendation={decisionReport.recommendation}
           />
 
           <div className="metrics-grid-3">
             <MetricCard
-              label="Current vs planned visitors per arm"
-              value={`${minCurrentArmVisitors.toLocaleString()} / ${decisionInput.planned_n_per_arm.toLocaleString()}`}
-              progressPct={decisionReport.sample_progress_pct}
-              caption={`${decisionReport.sample_progress_pct.toFixed(1)}% of planned sample horizon`}
+              label="Sample horizon progress"
+              value={
+                decisionReport.sample_progress_pct !== null
+                  ? `${decisionReport.sample_progress_pct.toFixed(1)}%`
+                  : "UNKNOWN"
+              }
+              progressPct={decisionReport.sample_progress_pct ?? undefined}
+              caption={
+                decisionReport.sample_progress_pct !== null
+                  ? "Calculated by Verity against user-supplied horizon"
+                  : "Flagsmith does not store planned sample size"
+              }
               status={
-                decisionReport.sample_progress_pct >= 100 ? "GREEN" : "YELLOW"
+                decisionReport.sample_progress_pct === null
+                  ? "UNKNOWN"
+                  : decisionReport.sample_progress_pct >= 100
+                    ? "GREEN"
+                    : "YELLOW"
               }
             />
 
             <MetricCard
               label="Traffic allocation (SRM)"
-              value={`p = ${decisionReport.srm_p_value.toFixed(3)}`}
-              caption={`${decisionInput.control_visitors.toLocaleString()} control vs ${decisionInput.treatment_visitors.toLocaleString()} treatment`}
-              status={decisionReport.srm_p_value < 0.001 ? "RED" : "GREEN"}
+              value={
+                decisionReport.srm_p_value !== null
+                  ? `p = ${decisionReport.srm_p_value.toFixed(3)}`
+                  : "UNKNOWN"
+              }
+              caption="Chi-square Sample Ratio Mismatch check"
+              status={
+                decisionReport.srm_p_value === null
+                  ? "UNKNOWN"
+                  : decisionReport.srm_p_value < 0.001
+                    ? "RED"
+                    : "GREEN"
+              }
             />
 
             <MetricCard
-              label="Observed statistical result"
+              label="Frequentist one-sided z-test"
               value={
                 decisionReport.observed_one_sided_p_value !== null
                   ? `p = ${decisionReport.observed_one_sided_p_value.toFixed(4)}`
                   : "Insufficient counts"
               }
-              caption={`Schedule-safe threshold across ${decisionInput.looks_performed} look(s): p < ${decisionReport.bonferroni_alpha.toFixed(4)}`}
+              caption={
+                decisionReport.bonferroni_alpha !== null
+                  ? `Bonferroni threshold: p < ${decisionReport.bonferroni_alpha.toFixed(4)}`
+                  : "Supply look schedule to compute adjusted threshold"
+              }
               status={
-                decisionReport.observed_one_sided_p_value !== null &&
-                decisionReport.observed_one_sided_p_value <
-                  decisionReport.bonferroni_alpha &&
-                decisionReport.sample_progress_pct >= 100
-                  ? "GREEN"
-                  : "YELLOW"
+                decisionReport.bonferroni_alpha === null
+                  ? "UNKNOWN"
+                  : decisionReport.observed_one_sided_p_value !== null &&
+                      decisionReport.observed_one_sided_p_value <
+                        decisionReport.bonferroni_alpha &&
+                      (decisionReport.sample_progress_pct ?? 0) >= 100
+                    ? "GREEN"
+                    : "YELLOW"
               }
             />
           </div>
 
           <SectionCard
-            title="Decision diagnostic checks"
-            description="Individual integrity and multiple-testing checks evaluated on this snapshot."
+            title="Peek Guard diagnostic checks"
+            description="Bayesian win probabilities from Flagsmith are never conflated with frequentist p-values, and simulated A/A false-positive rates characterize the stopping policy under a null model rather than the connected experiment."
           >
             <div className="check-list">
               {decisionReport.checks.map((check) => (
@@ -529,14 +659,14 @@ export function LivePeekGuardPage({
         </>
       ) : null}
 
-      {/* Monte Carlo A/A Simulator */}
+      {/* Reproducible Monte Carlo A/A Simulator */}
       <SectionCard
-        title="Monte Carlo A/A false-positive simulator"
-        description="Simulate null-effect experiments under your look schedule to quantify unadjusted optional-stopping risk."
+        title="Monte Carlo A/A stopping-policy simulator (calculated by Verity)"
+        description="Simulates synthetic null-effect A/A experiments to illustrate how repeated unadjusted peeking inflates false-positive rates under a frequentist stopping rule."
       >
         <div style={{ display: "flex", flexDirection: "column", gap: 20 }}>
           <div className="form-grid-3">
-            <FormField id="live-sim-count" label="Number of simulations">
+            <FormField id="live-sim-count" label="Number of A/A simulations">
               <input
                 id="live-sim-count"
                 type="number"
@@ -553,7 +683,7 @@ export function LivePeekGuardPage({
               />
             </FormField>
 
-            <FormField id="live-sim-looks" label="Number of interim looks">
+            <FormField id="live-sim-looks" label="Scheduled interim looks">
               <input
                 id="live-sim-looks"
                 type="number"
@@ -632,7 +762,7 @@ export function LivePeekGuardPage({
                         <span className="policy-chart-name">{meta.name}</span>
                         <div className="policy-chart-stats">
                           <span className="policy-rate-main">
-                            {ratePct.toFixed(2)}% false-positive rate
+                            {ratePct.toFixed(2)}% policy FP rate
                           </span>
                           <span className="policy-rate-ci">
                             95% CI [{ciLowPct.toFixed(2)}%,{" "}
@@ -664,11 +794,11 @@ export function LivePeekGuardPage({
               <div className="context-banner info">
                 <Info size={16} />
                 <div>
-                  <strong>Statistical methodology distinction:</strong> Peek
-                  Guard evaluates frequentist two-proportion z-tests and Sample
-                  Ratio Mismatch chi-square checks. It does{" "}
-                  <strong>not</strong> reproduce or audit Flagsmith&apos;s
-                  built-in Bayesian posterior engine.
+                  <strong>Statistical methodology distinction:</strong> Simulated
+                  false-positive rates above measure stopping-policy behavior on
+                  synthetic null A/A Bernoulli trials; they are not observed
+                  properties of your connected Flagsmith experiment and do not
+                  reproduce Flagsmith&apos;s Bayesian engine.
                 </div>
               </div>
             </>

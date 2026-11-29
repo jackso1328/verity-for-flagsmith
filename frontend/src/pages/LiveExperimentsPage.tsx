@@ -1,42 +1,71 @@
 import {
+  Activity,
   AlertCircle,
+  AlertTriangle,
   FlaskConical,
   Info,
   Loader2,
   RefreshCw,
   ShieldAlert,
 } from "lucide-react";
+import { FormField } from "../components/FormField";
 import { PageHeader } from "../components/PageHeader";
 import { SectionCard } from "../components/SectionCard";
 import { EmptyState, LoadingState } from "../components/States";
 import { StatusBadge } from "../components/StatusBadge";
 import type {
+  DataProvenance,
   ExperimentSummary,
   LiveExperimentDataView,
   LiveNavPage,
 } from "../types";
 
+function provenanceLabel(prov: DataProvenance): string {
+  switch (prov) {
+    case "flagsmith_api":
+      return "Retrieved directly from Flagsmith";
+    case "warehouse":
+      return "Retrieved from configured warehouse";
+    case "verity_calculated":
+      return "Calculated by Verity";
+    case "user_supplied":
+      return "User-supplied policy";
+    default:
+      return "Unavailable / not verified";
+  }
+}
+
 interface LiveExperimentsPageProps {
+  projectName: string | null;
   environmentName: string | null;
   experiments: ExperimentSummary[];
   selectedExperimentId: number | null;
   experimentData: LiveExperimentDataView | null;
   loading: boolean;
   onSelectExperiment: (experimentId: number) => void;
+  onSelectMetric: (metricId: number) => void;
+  onSelectTreatment: (treatmentKey: string) => void;
   onRefreshExperiment: () => void;
   onNavigateLive: (page: LiveNavPage) => void;
 }
 
 export function LiveExperimentsPage({
+  projectName,
   environmentName,
   experiments,
   selectedExperimentId,
   experimentData,
   loading,
   onSelectExperiment,
+  onSelectMetric,
+  onSelectTreatment,
   onRefreshExperiment,
   onNavigateLive,
 }: LiveExperimentsPageProps) {
+  const activeMetric = experimentData?.selected_metric ?? null;
+  const treatmentCandidates =
+    experimentData?.configured_variants.filter((v) => v !== "control") ?? [];
+
   return (
     <>
       <PageHeader
@@ -47,7 +76,7 @@ export function LiveExperimentsPage({
           </>
         }
         title="Experiments"
-        subtitle={`Real experiments discovered via Flagsmith's read-only Management API in ${environmentName ?? "your selected environment"}.`}
+        subtitle={`Real experiments discovered via Flagsmith's read-only Management API in ${projectName ? `${projectName} / ` : ""}${environmentName ?? "your selected environment"}.`}
         actions={
           selectedExperimentId !== null ? (
             <button
@@ -61,7 +90,7 @@ export function LiveExperimentsPage({
               ) : (
                 <RefreshCw size={15} />
               )}
-              <span>Refresh experiment</span>
+              <span>Refresh from Flagsmith</span>
             </button>
           ) : undefined
         }
@@ -69,7 +98,7 @@ export function LiveExperimentsPage({
 
       <SectionCard
         title={`Discovered experiments (${experiments.length})`}
-        description="Select an experiment to inspect its metadata, variant configuration, metrics, and stored statistical results."
+        description="Select an experiment to inspect its metadata, variant allocations, attached metrics, source provenance, and stored statistical results."
       >
         {experiments.length === 0 ? (
           <EmptyState
@@ -98,7 +127,7 @@ export function LiveExperimentsPage({
                     <span className="mono">{exp.name}</span>
                     <StatusBadge
                       status={
-                        exp.status === "running" || exp.status === "concluded"
+                        exp.status === "running" || exp.status === "completed"
                           ? "GREEN"
                           : "UNKNOWN"
                       }
@@ -118,10 +147,10 @@ export function LiveExperimentsPage({
       </SectionCard>
 
       {loading && !experimentData ? (
-        <LoadingState message="Fetching experiment detail and stored results from Flagsmith..." />
+        <LoadingState message="Fetching experiment detail, metric definitions, exposures, and stored results from Flagsmith..." />
       ) : experimentData ? (
         <>
-          {/* 1 & 2: Separated Metadata & Variant Configuration */}
+          {/* Metadata, Variants & Metric Selection */}
           <SectionCard
             title={`Experiment #${experimentData.experiment_id}: ${experimentData.name}`}
             description={
@@ -132,7 +161,7 @@ export function LiveExperimentsPage({
               <StatusBadge
                 status={
                   experimentData.status === "running" ||
-                  experimentData.status === "concluded"
+                  experimentData.status === "completed"
                     ? "GREEN"
                     : "UNKNOWN"
                 }
@@ -142,6 +171,16 @@ export function LiveExperimentsPage({
           >
             <div style={{ display: "flex", flexDirection: "column", gap: 18 }}>
               <div className="kv-grid">
+                <div className="kv-item">
+                  <span className="kv-label">Project / Environment</span>
+                  <span className="kv-value">
+                    {projectName ?? "Project"} / {environmentName ?? "Environment"}
+                  </span>
+                  <span className="kv-sub">
+                    Source: {provenanceLabel("flagsmith_api")}
+                  </span>
+                </div>
+
                 <div className="kv-item">
                   <span className="kv-label">Linked feature flag</span>
                   <span className="kv-value mono">
@@ -155,6 +194,9 @@ export function LiveExperimentsPage({
                     <span className="mono">
                       {experimentData.control_value ?? "default"}
                     </span>
+                    {experimentData.rollout_percentage !== null
+                      ? ` · Rollout ${experimentData.rollout_percentage}%`
+                      : ""}
                   </span>
                 </div>
 
@@ -164,36 +206,108 @@ export function LiveExperimentsPage({
                     {experimentData.configured_variants.join(", ")}
                   </span>
                   <span className="kv-sub">
-                    {experimentData.configured_variants.length} variant arm(s)
+                    {experimentData.unkeyed_multivariate_options > 0
+                      ? `${experimentData.unkeyed_multivariate_options} unkeyed option(s) detected!`
+                      : "All multivariate options keyed"}
                   </span>
                 </div>
 
                 <div className="kv-item">
-                  <span className="kv-label">Started at</span>
+                  <span className="kv-label">Quarantined exposures</span>
                   <span className="kv-value">
-                    {experimentData.started_at
-                      ? new Date(experimentData.started_at).toLocaleString()
-                      : "Not started yet"}
+                    {experimentData.excluded_quarantined_identities !== null
+                      ? experimentData.excluded_quarantined_identities.toLocaleString()
+                      : "Unavailable"}
                   </span>
                   <span className="kv-sub">
-                    {experimentData.ended_at
-                      ? `Ended: ${new Date(experimentData.ended_at).toLocaleString()}`
-                      : "Active / open"}
+                    Source:{" "}
+                    {provenanceLabel(
+                      experimentData.provenance_summary["exposures_summary"] ??
+                        "unavailable",
+                    )}
                   </span>
                 </div>
               </div>
 
-              {/* 3: Configured Metrics */}
+              {experimentData.unkeyed_multivariate_options > 0 && (
+                <div className="failure-callout">
+                  <div className="failure-callout-title">
+                    <AlertTriangle size={16} />
+                    <span>Unkeyed multivariate option detected</span>
+                  </div>
+                  <div className="failure-callout-body">
+                    {experimentData.unkeyed_multivariate_options} multivariate
+                    option(s) on this feature flag have no variation{" "}
+                    <span className="mono">key</span>. Flagsmith cannot
+                    attribute exposure events to unkeyed options.
+                  </div>
+                </div>
+              )}
+
+              {/* Metric & Treatment Selectors */}
+              {experimentData.metric_views.length > 0 && (
+                <div className="form-grid-2">
+                  <FormField
+                    id="live-exp-metric-select"
+                    label="Selected Flagsmith metric"
+                    hint="Changing metric invalidates prior metric-scoped Peek Guard records."
+                  >
+                    <select
+                      id="live-exp-metric-select"
+                      className="form-select"
+                      value={experimentData.selected_metric_id ?? ""}
+                      onChange={(e) => {
+                        const nextId = Number(e.target.value);
+                        if (nextId) onSelectMetric(nextId);
+                      }}
+                    >
+                      {experimentData.metric_views.map((mv) => (
+                        <option key={mv.metric_id} value={mv.metric_id}>
+                          {mv.metric_name} ({mv.aggregation}
+                          {mv.event_name ? ` · event '${mv.event_name}'` : ""}) —{" "}
+                          {mv.peek_guard_compatible
+                            ? "Peek Guard compatible"
+                            : "Unsupported for binomial Peek Guard"}
+                        </option>
+                      ))}
+                    </select>
+                  </FormField>
+
+                  {treatmentCandidates.length > 1 && (
+                    <FormField
+                      id="live-exp-trt-select"
+                      label="Treatment variant compared against control"
+                      hint="Select which non-control variation arm Verity evaluates."
+                    >
+                      <select
+                        id="live-exp-trt-select"
+                        className="form-select mono"
+                        value={experimentData.selected_treatment_key ?? ""}
+                        onChange={(e) => {
+                          if (e.target.value) onSelectTreatment(e.target.value);
+                        }}
+                      >
+                        {treatmentCandidates.map((vKey) => (
+                          <option key={vKey} value={vKey}>
+                            {vKey}
+                          </option>
+                        ))}
+                      </select>
+                    </FormField>
+                  )}
+                </div>
+              )}
+
+              {/* Configured Metrics Table */}
               <div>
                 <div className="form-label" style={{ marginBottom: 8 }}>
-                  Configured experiment metrics ({experimentData.metrics.length})
+                  Attached experiment metrics ({experimentData.metric_views.length})
                 </div>
-                {experimentData.metrics.length === 0 ? (
+                {experimentData.metric_views.length === 0 ? (
                   <div className="context-banner info">
                     <Info size={16} />
                     <div>
-                      No metrics are attached to this experiment in Flagsmith
-                      yet.
+                      No metrics are attached to this experiment in Flagsmith.
                     </div>
                   </div>
                 ) : (
@@ -203,19 +317,42 @@ export function LiveExperimentsPage({
                         <tr>
                           <th>Metric</th>
                           <th>Aggregation</th>
-                          <th>Expected direction</th>
+                          <th>Warehouse event</th>
+                          <th>Direction</th>
+                          <th>Peek Guard compatibility</th>
                         </tr>
                       </thead>
                       <tbody>
-                        {experimentData.metrics.map((m, idx) => (
-                          <tr key={m.id ?? idx}>
+                        {experimentData.metric_views.map((mv) => (
+                          <tr key={mv.metric_id}>
+                            <td className="mono">{mv.metric_name}</td>
+                            <td className="mono">{mv.aggregation}</td>
                             <td className="mono">
-                              {m.metric_name ??
-                                (m.metric ? `Metric #${m.metric}` : "Unnamed")}
+                              {mv.event_name ?? "Not exposed"}
                             </td>
-                            <td>{m.aggregation ?? "—"}</td>
                             <td>
-                              {m.expected_direction ?? m.direction ?? "—"}
+                              {mv.expected_direction || mv.direction || "—"}
+                            </td>
+                            <td>
+                              <StatusBadge
+                                status={
+                                  mv.peek_guard_compatible
+                                    ? "GREEN"
+                                    : mv.compatibility_status ===
+                                        "unsupported_aggregation"
+                                      ? "YELLOW"
+                                      : "UNKNOWN"
+                                }
+                                label={
+                                  mv.peek_guard_compatible
+                                    ? "Compatible (occurrence)"
+                                    : mv.compatibility_status ===
+                                        "unsupported_aggregation"
+                                      ? `Unsupported (${mv.aggregation})`
+                                      : "Missing / uncomputed"
+                                }
+                                size="sm"
+                              />
                             </td>
                           </tr>
                         ))}
@@ -227,10 +364,14 @@ export function LiveExperimentsPage({
             </div>
           </SectionCard>
 
-          {/* 4: Actual Statistical Results (Never fabricated) */}
+          {/* Stored Statistical Results & Provenance */}
           <SectionCard
-            title="Stored statistical results"
-            description="Visitor exposure counts and metric totals read directly from Flagsmith's /results/ endpoint."
+            title={
+              activeMetric
+                ? `Stored results for metric: ${activeMetric.metric_name} (${activeMetric.aggregation})`
+                : "Stored statistical results"
+            }
+            description="Original Flagsmith values are preserved unaltered. Missing variants remain missing (never coerced to zero), and non-occurrence metrics are never converted into fake binary conversion counts."
             action={
               <StatusBadge
                 status={experimentData.results_accessible ? "GREEN" : "UNKNOWN"}
@@ -261,14 +402,15 @@ export function LiveExperimentsPage({
                   </div>
                 </div>
 
-                <div style={{ fontSize: 13, color: "var(--text-secondary)" }}>
-                  Verity never fabricates or substitutes sample visitor counts
-                  when Flagsmith results are uncomputed. You can still open{" "}
-                  <strong>Peek Guard</strong> to run A/A simulations or enter a
-                  manual snapshot explicitly.
-                </div>
-
-                <div>
+                <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => onNavigateLive("live_canary")}
+                  >
+                    <Activity size={14} />
+                    <span>Inspect pipeline evidence in Canary</span>
+                  </button>
                   <button
                     type="button"
                     className="btn btn-sm"
@@ -279,8 +421,29 @@ export function LiveExperimentsPage({
                   </button>
                 </div>
               </div>
-            ) : (
+            ) : activeMetric ? (
               <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+                {/* Metric Compatibility / Transformation Banner */}
+                {!activeMetric.peek_guard_compatible ? (
+                  <div className="context-banner sandbox">
+                    <AlertTriangle size={16} />
+                    <div>
+                      <strong>Metric limitation:</strong>{" "}
+                      {activeMetric.compatibility_explanation}
+                    </div>
+                  </div>
+                ) : (
+                  activeMetric.transformation_note && (
+                    <div className="context-banner info">
+                      <Info size={16} />
+                      <div>
+                        <strong>Metric interpretation:</strong>{" "}
+                        {activeMetric.transformation_note}
+                      </div>
+                    </div>
+                  )
+                )}
+
                 <div className="kv-grid">
                   <div className="kv-item">
                     <span className="kv-label">Results computed at</span>
@@ -295,6 +458,12 @@ export function LiveExperimentsPage({
                       {experimentData.results_is_final
                         ? "Final snapshot"
                         : "Interim snapshot"}
+                      {" · "}
+                      {provenanceLabel(
+                        experimentData.provenance_summary[
+                          "experiment_results"
+                        ] ?? "flagsmith_api",
+                      )}
                     </span>
                   </div>
 
@@ -303,9 +472,19 @@ export function LiveExperimentsPage({
                     <span className="kv-value mono">
                       {experimentData.srm_p_value !== null
                         ? experimentData.srm_p_value.toFixed(4)
-                        : "Not reported"}
+                        : "Unavailable"}
                     </span>
-                    <span className="kv-sub">Sample Ratio Mismatch check</span>
+                    <span className="kv-sub">
+                      Source: {provenanceLabel(experimentData.srm_provenance)}
+                    </span>
+                  </div>
+
+                  <div className="kv-item">
+                    <span className="kv-label">Planned sample &amp; looks</span>
+                    <span className="kv-value">Unavailable in Flagsmith</span>
+                    <span className="kv-sub">
+                      Not stored by Flagsmith API; supply in Peek Guard
+                    </span>
                   </div>
                 </div>
 
@@ -314,27 +493,55 @@ export function LiveExperimentsPage({
                     <thead>
                       <tr>
                         <th>Variant key</th>
-                        <th>Observed exposures (n)</th>
-                        <th>Metric sum</th>
-                        <th>Reported relative lift</th>
-                        <th>Reported win probability</th>
+                        <th>Rollout split</th>
+                        <th>Exposures (n)</th>
+                        <th>Raw metric sum</th>
+                        <th>Validated conversions</th>
+                        <th>Bayesian lift</th>
+                        <th>Bayesian chance to win</th>
+                        <th>Source provenance</th>
                       </tr>
                     </thead>
                     <tbody>
-                      {experimentData.variant_counts.map((vc) => (
+                      {activeMetric.variants.map((vc) => (
                         <tr key={vc.variant_key}>
                           <td className="mono">{vc.variant_key}</td>
-                          <td>{vc.exposures.toLocaleString()}</td>
-                          <td>{vc.total_metric_sum.toLocaleString()}</td>
                           <td>
-                            {vc.relative_lift !== null
-                              ? `${(vc.relative_lift * 100).toFixed(2)}%`
+                            {vc.configured_allocation_pct !== null
+                              ? `${vc.configured_allocation_pct.toFixed(1)}%`
                               : "—"}
                           </td>
                           <td>
-                            {vc.win_probability !== null
-                              ? `${(vc.win_probability * 100).toFixed(1)}%`
+                            {vc.has_source_stats && vc.exposures_n !== null
+                              ? vc.exposures_n.toLocaleString()
+                              : "Missing in source"}
+                          </td>
+                          <td>
+                            {vc.has_source_stats && vc.raw_metric_sum !== null
+                              ? vc.raw_metric_sum.toLocaleString()
+                              : "Missing in source"}
+                          </td>
+                          <td>
+                            {vc.conversion_count !== null
+                              ? vc.conversion_count.toLocaleString()
+                              : activeMetric.aggregation !== "occurrence"
+                                ? "N/A (non-occurrence)"
+                                : "Missing"}
+                          </td>
+                          <td>
+                            {vc.bayesian_lift !== null
+                              ? `${(vc.bayesian_lift * 100).toFixed(2)}%`
                               : "—"}
+                          </td>
+                          <td>
+                            {vc.bayesian_chance_to_win !== null
+                              ? `${(vc.bayesian_chance_to_win * 100).toFixed(1)}%`
+                              : "—"}
+                          </td>
+                          <td>
+                            <span className="evidence-chip">
+                              {provenanceLabel(vc.provenance)}
+                            </span>
                           </td>
                         </tr>
                       ))}
@@ -342,18 +549,28 @@ export function LiveExperimentsPage({
                   </table>
                 </div>
 
-                <div>
+                <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
                   <button
                     type="button"
-                    className="btn btn-primary"
-                    onClick={() => onNavigateLive("live_peek")}
+                    className="btn"
+                    onClick={() => onNavigateLive("live_canary")}
                   >
-                    <ShieldAlert size={15} />
-                    <span>Evaluate real counts in Peek Guard</span>
+                    <Activity size={15} />
+                    <span>Inspect pipeline evidence (Canary Mode 2)</span>
                   </button>
+                  {activeMetric.peek_guard_compatible && (
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      onClick={() => onNavigateLive("live_peek")}
+                    >
+                      <ShieldAlert size={15} />
+                      <span>Evaluate in Peek Guard</span>
+                    </button>
+                  )}
                 </div>
               </div>
-            )}
+            ) : null}
           </SectionCard>
         </>
       ) : null}

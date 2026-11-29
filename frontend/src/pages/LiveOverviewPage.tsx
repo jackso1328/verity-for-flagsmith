@@ -1,7 +1,9 @@
 import {
   Activity,
   ChevronDown,
+  Clock,
   FlaskConical,
+  Info,
   Loader2,
   RefreshCw,
   Settings,
@@ -12,6 +14,7 @@ import { MetricCard } from "../components/MetricCard";
 import { PageHeader } from "../components/PageHeader";
 import { SectionCard } from "../components/SectionCard";
 import { LoadingState } from "../components/States";
+import { StatusBadge } from "../components/StatusBadge";
 import { VerdictCard } from "../components/VerdictCard";
 import type {
   LiveNavPage,
@@ -39,6 +42,8 @@ export function LiveOverviewPage({
   );
   const warehouse = session.warehouses[0] ?? null;
   const expData = overview?.selected_experiment_data ?? null;
+  const selectedMetric = expData?.selected_metric ?? null;
+  const records = overview?.verification_records ?? session.verification_records;
 
   return (
     <>
@@ -49,7 +54,7 @@ export function LiveOverviewPage({
           </span>
         }
         title="Live Overview"
-        subtitle="Real-time read-only status of your connected Flagsmith installation, experimentation warehouse, and selected experiment."
+        subtitle="Actual verification state for your connected Flagsmith instance, selected experiment, metric, and session verification records."
         actions={
           <button
             type="button"
@@ -67,10 +72,20 @@ export function LiveOverviewPage({
         }
       />
 
-      {/* Connected Infrastructure Context */}
+      <div className="context-banner info">
+        <Info size={16} />
+        <div>
+          <strong>Connection vs. experiment verification:</strong> Reaching your
+          Flagsmith API only confirms connectivity. An experiment verdict
+          reaches <strong>GREEN</strong> only when pipeline attribution and
+          statistical stopping criteria are both verified with live evidence.
+        </div>
+      </div>
+
+      {/* Connected Selection Context */}
       <SectionCard
-        title="Connected Flagsmith workspace"
-        description="Active server session state retrieved from your self-hosted Flagsmith API."
+        title="Selected Flagsmith context"
+        description="Changing project, environment, experiment, or metric automatically marks previous verification records stale."
       >
         <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
           <div className="kv-grid">
@@ -80,30 +95,22 @@ export function LiveOverviewPage({
                 {session.api_url ?? "Not connected"}
               </span>
               <span className="kv-sub">
-                Scheme: {session.auth_scheme ?? "Api-Key"} (read-only)
+                Scheme: {session.auth_scheme ?? "Api-Key"} (GET-only Management
+                API)
               </span>
             </div>
 
             <div className="kv-item">
-              <span className="kv-label">Selected project</span>
+              <span className="kv-label">Project / Environment</span>
               <span className="kv-value">
                 {activeProject
                   ? activeProject.name
-                  : session.organisations[0]?.name ?? "Unscoped / Manual"}
-              </span>
-              <span className="kv-sub">
-                {session.projects.length} project(s) discovered
-              </span>
-            </div>
-
-            <div className="kv-item">
-              <span className="kv-label">Selected environment</span>
-              <span className="kv-value">
-                {session.selected_environment_name ?? "None selected"}
+                  : session.organisations[0]?.name ?? "Unscoped"}{" "}
+                / {session.selected_environment_name ?? "None"}
               </span>
               <span className="kv-sub">
                 {session.selected_environment_is_production
-                  ? "Production environment (Canary blocked)"
+                  ? "Production environment (Mode 1 Canary blocked)"
                   : "Non-production environment"}
               </span>
             </div>
@@ -121,6 +128,22 @@ export function LiveOverviewPage({
                 {session.experiments.length} experiment(s) in environment
               </span>
             </div>
+
+            <div className="kv-item">
+              <span className="kv-label">Selected metric</span>
+              <span className="kv-value mono">
+                {selectedMetric
+                  ? `${selectedMetric.metric_name} (${selectedMetric.aggregation})`
+                  : "None selected"}
+              </span>
+              <span className="kv-sub">
+                {selectedMetric
+                  ? selectedMetric.peek_guard_compatible
+                    ? `Compatible · event '${selectedMetric.event_name ?? "unexposed"}'`
+                    : `Unsupported (${selectedMetric.aggregation})`
+                  : "Select experiment to inspect metrics"}
+              </span>
+            </div>
           </div>
 
           <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
@@ -130,7 +153,7 @@ export function LiveOverviewPage({
               onClick={() => onNavigateLive("live_experiments")}
             >
               <FlaskConical size={14} />
-              <span>Inspect experiments ({session.experiments.length})</span>
+              <span>Experiments ({session.experiments.length})</span>
             </button>
             <button
               type="button"
@@ -138,7 +161,7 @@ export function LiveOverviewPage({
               onClick={() => onNavigateLive("live_canary")}
             >
               <Activity size={14} />
-              <span>Open Ground-Truth Canary</span>
+              <span>Ground-Truth Canary</span>
             </button>
             <button
               type="button"
@@ -146,7 +169,7 @@ export function LiveOverviewPage({
               onClick={() => onNavigateLive("live_peek")}
             >
               <ShieldAlert size={14} />
-              <span>Open Peek Guard</span>
+              <span>Peek Guard</span>
             </button>
             <button
               type="button"
@@ -172,11 +195,11 @@ export function LiveOverviewPage({
             mode="live_flagsmith"
           />
 
-          <div className="metrics-grid-3">
+          <div className="metrics-grid-4">
             <MetricCard
               label="Connection health"
               value={session.connection_status}
-              caption={`${session.connection_checks.filter((c) => c.status === "GREEN").length} / ${session.connection_checks.length} connection checks passed`}
+              caption={`${session.connection_checks.filter((c) => c.status === "GREEN").length} / ${session.connection_checks.length} connection probes passed`}
               status={session.connection_status}
             />
 
@@ -192,7 +215,7 @@ export function LiveOverviewPage({
                   ? warehouse.total_events_received !== null
                     ? `${warehouse.total_events_received.toLocaleString()} total events recorded`
                     : warehouse.name || "Warehouse registered"
-                  : "No warehouse connection reported for this environment"
+                  : "No warehouse reported for this environment"
               }
               status={
                 warehouse?.status === "connected"
@@ -204,20 +227,20 @@ export function LiveOverviewPage({
             />
 
             <MetricCard
-              label="Experiment results availability"
+              label="Experiment results"
               value={
                 expData
                   ? expData.results_accessible
                     ? "Accessible"
                     : "Not accessible"
-                  : "No experiment selected"
+                  : "No experiment"
               }
               caption={
                 expData
                   ? expData.results_accessible
-                    ? `${expData.variant_counts.length} variant(s) with computed counts`
-                    : "Flagsmith has not computed statistical counts yet"
-                  : "Select an experiment on the Experiments page"
+                    ? `Retrieved from Flagsmith (${selectedMetric?.aggregation ?? "metric"})`
+                    : "Uncomputed in Flagsmith"
+                  : "Select an experiment"
               }
               status={
                 expData
@@ -227,12 +250,104 @@ export function LiveOverviewPage({
                   : "UNKNOWN"
               }
             />
+
+            <MetricCard
+              label="Check summary"
+              value={`${overview.passed_checks.length} passed`}
+              caption={`${overview.failed_checks.length} failed · ${overview.warning_checks.length} warnings · ${overview.unknown_checks.length} unknown`}
+              status={overview.overall_status}
+            />
           </div>
+
+          {/* Session-Persisted Verification Records */}
+          <SectionCard
+            title={`Session verification records (${records.length})`}
+            description="Actual verification runs recorded in this server session. Records marked STALE were invalidated by a subsequent resource selection change and do not contribute to a GREEN verdict."
+          >
+            {records.length === 0 ? (
+              <div style={{ fontSize: 13.5, color: "var(--text-secondary)" }}>
+                No Canary or Peek Guard verifications have been executed in this
+                session yet. Run <strong>Mode 2 evidence inspection</strong> on
+                Ground-Truth Canary and evaluate your stopping policy on{" "}
+                <strong>Peek Guard</strong>.
+              </div>
+            ) : (
+              <div className="check-list">
+                {records.map((rec, idx) => (
+                  <div
+                    key={`${rec.verification_type}-${idx}`}
+                    className="check-row"
+                  >
+                    <div className="check-row-main">
+                      <div className="check-row-header">
+                        <span className="check-title">
+                          {rec.verification_type === "canary_observational"
+                            ? "Canary Mode 2 (Real experiment evidence)"
+                            : rec.verification_type === "canary_synthetic"
+                              ? "Canary Mode 1 (Synthetic telemetry test)"
+                              : "Peek Guard (Live experiment + user policy)"}
+                        </span>
+                        <span className="check-id">{rec.execution_mode}</span>
+                        {rec.stale && (
+                          <StatusBadge
+                            status="YELLOW"
+                            label="STALE (Invalidated)"
+                            size="sm"
+                          />
+                        )}
+                      </div>
+                      <div className="check-desc">{rec.evidence_summary}</div>
+                      {rec.stale && rec.stale_reason && (
+                        <div
+                          style={{
+                            fontSize: 12.5,
+                            color: "var(--amber-text)",
+                            fontWeight: 500,
+                          }}
+                        >
+                          Invalidated: {rec.stale_reason}
+                        </div>
+                      )}
+                      <div className="check-evidence">
+                        <span className="evidence-chip">
+                          <Clock
+                            size={11}
+                            style={{ verticalAlign: "middle", marginRight: 4 }}
+                          />
+                          {new Date(rec.recorded_at).toLocaleTimeString()}
+                        </span>
+                        {rec.environment_name && (
+                          <span className="evidence-chip">
+                            Env: {rec.environment_name}
+                          </span>
+                        )}
+                        {rec.experiment_name && (
+                          <span className="evidence-chip mono">
+                            Exp: {rec.experiment_name}
+                          </span>
+                        )}
+                        {rec.metric_name && (
+                          <span className="evidence-chip mono">
+                            Metric: {rec.metric_name}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                    <StatusBadge
+                      status={rec.stale ? "UNKNOWN" : rec.status}
+                      label={rec.stale ? "Stale" : rec.status}
+                      size="sm"
+                    />
+                  </div>
+                ))}
+              </div>
+            )}
+          </SectionCard>
 
           <details className="disclosure-box" open>
             <summary className="disclosure-summary">
               <span>
-                Live workspace verification checks ({overview.checks.length})
+                All live verification checks ({overview.checks.length})
               </span>
               <ChevronDown size={16} />
             </summary>

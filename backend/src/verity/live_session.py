@@ -2,11 +2,12 @@
 
 Security properties & documented limitations:
 - Credentials (`admin_api_key` and `environment_key`s) are held in `SecretStr` objects strictly in
-  process memory and are never written to disk, logs, or HTTP responses.
+  process memory and are never written to disk, logs, verification records, or HTTP responses.
 - Clients identify their session only via an opaque random `HttpOnly`, `SameSite=Lax` cookie.
+- Verification records (`VerificationRecord`) are scoped strictly per session and marked stale
+  whenever the underlying project, environment, experiment, or metric selection changes.
 - Limitation: Single-process in-memory store (capped at 32 sessions, 2-hour idle TTL). Restarting
-  the Verity server clears active interactive sessions. Designed for local/team developer usage,
-  not as a multi-tenant public credential vault.
+  the Verity server clears active interactive sessions. Not a multi-instance secret vault.
 """
 
 from __future__ import annotations
@@ -15,10 +16,12 @@ import secrets
 import threading
 import time
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import Literal
 
-from pydantic import SecretStr
+from pydantic import BaseModel, Field, SecretStr
 
+from verity.canary.models import CanaryReport
 from verity.integrations.flagsmith.models import (
     ExperimentSummary,
     OrganisationInfo,
@@ -27,10 +30,35 @@ from verity.integrations.flagsmith.models import (
     WarehouseConnectionInfo,
 )
 from verity.models import CheckResult, VerificationStatus
+from verity.peek_guard.evaluator import PeekDecisionReport
 
 SESSION_COOKIE_NAME = "verity_live_session"
 MAX_ACTIVE_SESSIONS = 32
 SESSION_TTL_SECONDS = 7200.0
+
+VerificationKind = Literal["canary_synthetic", "canary_observational", "peek_guard"]
+
+
+class VerificationRecord(BaseModel):
+    """Sanitized, credential-free record of a verification run executed in this session."""
+
+    verification_type: VerificationKind
+    recorded_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+    project_id: int | None = None
+    environment_id: int | None = None
+    environment_name: str | None = None
+    experiment_id: int | None = None
+    experiment_name: str | None = None
+    metric_id: int | None = None
+    metric_name: str | None = None
+    treatment_key: str | None = None
+    execution_mode: str
+    checks: list[CheckResult] = Field(default_factory=list)
+    evidence_summary: str
+    status: VerificationStatus
+    limitations: list[str] = Field(default_factory=list)
+    stale: bool = False
+    stale_reason: str | None = None
 
 
 @dataclass
@@ -48,6 +76,8 @@ class LiveSessionData:
     selected_project_id: int | None = None
     selected_environment_id: int | None = None
     selected_experiment_id: int | None = None
+    selected_metric_id: int | None = None
+    selected_treatment_key: str | None = None
 
     # Cached non-sensitive discovery snapshot
     connection_status: VerificationStatus = VerificationStatus.UNKNOWN
@@ -59,7 +89,52 @@ class LiveSessionData:
     experiments: list[ExperimentSummary] = field(default_factory=list)
     limitations: list[str] = field(default_factory=list)
 
+    # Session-scoped verification records (never contain credentials)
+    canary_synthetic_record: VerificationRecord | None = None
+    canary_observational_record: VerificationRecord | None = None
+    peek_guard_record: VerificationRecord | None = None
+    latest_canary_report: CanaryReport | None = None
+    latest_observational_report: CanaryReport | None = None
+    latest_peek_report: PeekDecisionReport | None = None
+
     last_accessed_monotonic: float = field(default_factory=time.monotonic)
+
+    def invalidate_for_environment_change(self, reason: str) -> None:
+        """Mark all prior environment- and experiment-scoped verification records stale."""
+        for attr in (
+            "canary_synthetic_record",
+            "canary_observational_record",
+            "peek_guard_record",
+        ):
+            rec: VerificationRecord | None = getattr(self, attr)
+            if rec is not None and not rec.stale:
+                setattr(
+                    self,
+                    attr,
+                    rec.model_copy(update={"stale": True, "stale_reason": reason}),
+                )
+
+    def invalidate_for_experiment_or_metric_change(self, reason: str) -> None:
+        """Mark experiment- and metric-scoped verification records stale."""
+        for attr in ("canary_observational_record", "peek_guard_record"):
+            rec: VerificationRecord | None = getattr(self, attr)
+            if rec is not None and not rec.stale:
+                setattr(
+                    self,
+                    attr,
+                    rec.model_copy(update={"stale": True, "stale_reason": reason}),
+                )
+
+    def verification_records_list(self) -> list[VerificationRecord]:
+        return [
+            rec
+            for rec in (
+                self.canary_observational_record,
+                self.canary_synthetic_record,
+                self.peek_guard_record,
+            )
+            if rec is not None
+        ]
 
 
 class LiveSessionStore:
