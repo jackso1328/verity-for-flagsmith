@@ -1,25 +1,31 @@
-import { Menu, Radio, Server } from "lucide-react";
-import type { VerificationStatus } from "../types";
-import { NAV_ITEMS, type NavPage } from "./AppSidebar";
+import { ArrowLeftRight, Menu, Radio, Server } from "lucide-react";
+import type { DemoNavPage, LiveNavPage, VerificationStatus } from "../types";
+import { DEMO_NAV_ITEMS, LIVE_NAV_ITEMS } from "./AppSidebar";
 import { StatusBadge } from "./StatusBadge";
 
 interface TopbarProps {
-  activePage: NavPage;
-  flagsmithConfigured: boolean;
-  healthStatus: VerificationStatus | null;
+  workspaceKind: "demo" | "live";
+  activePage: DemoNavPage | LiveNavPage;
+  liveEnvName?: string | null;
+  liveStatus?: VerificationStatus | null;
   onOpenMobileMenu: () => void;
-  onNavigate: (page: NavPage) => void;
+  onSwitchWorkspace: () => void;
 }
 
 export function Topbar({
+  workspaceKind,
   activePage,
-  flagsmithConfigured,
-  healthStatus,
+  liveEnvName,
+  liveStatus,
   onOpenMobileMenu,
-  onNavigate,
+  onSwitchWorkspace,
 }: TopbarProps) {
-  const currentLabel =
-    NAV_ITEMS.find((item) => item.id === activePage)?.label ?? "Overview";
+  const isDemo = workspaceKind === "demo";
+  const currentLabel = isDemo
+    ? (DEMO_NAV_ITEMS.find((item) => item.id === activePage)?.label ??
+      "Demo Overview")
+    : (LIVE_NAV_ITEMS.find((item) => item.id === activePage)?.label ??
+      "Live Overview");
 
   return (
     <header className="topbar">
@@ -35,7 +41,9 @@ export function Topbar({
           </button>
 
           <nav className="breadcrumbs" aria-label="Breadcrumb">
-            <span className="breadcrumb-root">Verity</span>
+            <span className="breadcrumb-root">
+              {isDemo ? "Demo Workspace" : "Live Flagsmith"}
+            </span>
             <span className="breadcrumb-sep" aria-hidden="true">
               /
             </span>
@@ -44,39 +52,41 @@ export function Topbar({
         </div>
 
         <div className="topbar-right">
-          <span
-            className={`env-indicator ${flagsmithConfigured ? "env-live" : "env-sandbox"}`}
-            title={
-              flagsmithConfigured
-                ? "Self-hosted Flagsmith environment variables are set"
-                : "Running in Sandbox / Offline mode; live Flagsmith credentials are not configured"
-            }
-          >
-            {flagsmithConfigured ? <Server size={13} /> : <Radio size={13} />}
-            <span>
-              {flagsmithConfigured
-                ? "Self-Hosted Flagsmith"
-                : "Sandbox / Offline"}
-            </span>
-          </span>
-
-          {healthStatus && (
-            <StatusBadge
-              status={healthStatus}
-              label={`Health: ${healthStatus}`}
-              size="sm"
-            />
-          )}
-
-          {activePage !== "ci" && (
-            <button
-              type="button"
-              className="btn btn-sm"
-              onClick={() => onNavigate("ci")}
+          {isDemo ? (
+            <span
+              className="env-indicator env-sandbox"
+              title="Simulated Flagsmith environment — no Flagsmith credentials or network calls"
             >
-              Connection status
-            </button>
+              <Radio size={13} />
+              <span>DEMO · Checkout Platform / Development</span>
+            </span>
+          ) : (
+            <>
+              <span
+                className="env-indicator env-live"
+                title="Connected to live self-hosted Flagsmith instance"
+              >
+                <Server size={13} />
+                <span>LIVE · {liveEnvName || "Select environment"}</span>
+              </span>
+              {liveStatus && (
+                <StatusBadge
+                  status={liveStatus}
+                  label={`Status: ${liveStatus}`}
+                  size="sm"
+                />
+              )}
+            </>
           )}
+
+          <button
+            type="button"
+            className="btn btn-sm"
+            onClick={onSwitchWorkspace}
+          >
+            <ArrowLeftRight size={13} />
+            <span>Switch mode</span>
+          </button>
         </div>
       </div>
     </header>

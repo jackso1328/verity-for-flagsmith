@@ -9,6 +9,29 @@ export type FaultMode =
 
 export type ExecutionMode = "sandbox_simulation" | "live_flagsmith";
 
+export type WorkspaceScreen =
+  | "entry"
+  | "demo_walkthrough"
+  | "demo"
+  | "live_wizard"
+  | "live";
+
+export type DemoNavPage =
+  | "demo_overview"
+  | "demo_canary"
+  | "demo_peek"
+  | "demo_ci";
+
+export type LiveNavPage =
+  | "live_overview"
+  | "live_experiments"
+  | "live_canary"
+  | "live_peek"
+  | "live_ci"
+  | "live_settings";
+
+export type AuthScheme = "Api-Key" | "Token";
+
 export interface CheckResult {
   name: string;
   status: VerificationStatus;
@@ -159,4 +182,161 @@ export interface HealthReport {
   status: VerificationStatus;
   checks: CheckResult[];
   generated_at: string;
+}
+
+/* ==========================================================================
+   Live Flagsmith Workspace Types (Sanitized — never contain raw secrets)
+   ========================================================================== */
+
+export interface OrganisationInfo {
+  id: number;
+  name: string;
+}
+
+export interface ProjectInfo {
+  id: number;
+  name: string;
+  organisation: number | null;
+}
+
+export interface RedactedEnvironmentInfo {
+  id: number;
+  name: string;
+  project: number | null;
+  key_hint: string;
+  looks_like_production: boolean;
+}
+
+export interface WarehouseConnectionInfo {
+  id: number;
+  warehouse_type: string;
+  status: string;
+  name: string;
+  total_events_received: number | null;
+  last_event_received_at: string | null;
+}
+
+export interface MultivariateOptionInfo {
+  id: number | null;
+  key: string | null;
+  string_value: string | null;
+  percentage_allocation: number | null;
+}
+
+export interface ExperimentFeatureInfo {
+  id: number;
+  name: string;
+  type: string | null;
+  initial_value: string | number | boolean | null;
+  multivariate_options: MultivariateOptionInfo[];
+}
+
+export interface ExperimentMetricInfo {
+  id: number | null;
+  metric: number | null;
+  metric_name: string | null;
+  aggregation: string | null;
+  direction: string | null;
+  expected_direction: string | null;
+}
+
+export interface ExperimentSummary {
+  id: number;
+  name: string;
+  status: string;
+  hypothesis: string;
+  feature: number | ExperimentFeatureInfo | null;
+  metrics: ExperimentMetricInfo[];
+  started_at: string | null;
+  ended_at: string | null;
+}
+
+export interface VariantObservedCounts {
+  variant_key: string;
+  exposures: number;
+  total_metric_sum: number;
+  win_probability: number | null;
+  relative_lift: number | null;
+}
+
+export interface LiveExperimentDataView {
+  experiment_id: number;
+  name: string;
+  status: string;
+  hypothesis: string;
+  started_at: string | null;
+  ended_at: string | null;
+  feature_id: number | null;
+  feature_name: string | null;
+  control_value: string | null;
+  configured_variants: string[];
+  metrics: ExperimentMetricInfo[];
+  results_accessible: boolean;
+  results_unavailable_reason: string | null;
+  missing_data_source: string | null;
+  results_as_of: string | null;
+  results_is_final: boolean;
+  srm_p_value: number | null;
+  variant_counts: VariantObservedCounts[];
+  can_populate_peek_guard: boolean;
+  mapped_control_visitors: number | null;
+  mapped_control_conversions: number | null;
+  mapped_treatment_visitors: number | null;
+  mapped_treatment_conversions: number | null;
+  mapped_reported_win_prob: number | null;
+}
+
+export interface LiveConnectRequest {
+  use_server_env?: boolean;
+  api_url?: string;
+  admin_api_key?: string;
+  auth_scheme?: AuthScheme;
+  environment_key?: string;
+  environment_name?: string;
+}
+
+export interface LiveSelectRequest {
+  project_id?: number | null;
+  environment_id?: number | null;
+  manual_environment_key?: string;
+  manual_environment_name?: string;
+  experiment_id?: number | null;
+}
+
+export interface LiveCanaryGuardedRequest {
+  spec: CanarySpec;
+  confirm_synthetic_ingestion: boolean;
+  confirm_non_production_target: boolean;
+}
+
+export interface LiveSessionStateResponse {
+  connected: boolean;
+  server_env_available: boolean;
+  api_url: string | null;
+  auth_scheme: string | null;
+  connection_status: VerificationStatus;
+  connection_checks: CheckResult[];
+  organisations: OrganisationInfo[];
+  projects: ProjectInfo[];
+  environments: RedactedEnvironmentInfo[];
+  warehouses: WarehouseConnectionInfo[];
+  experiments: ExperimentSummary[];
+  selected_project_id: number | null;
+  selected_environment_id: number | null;
+  selected_environment_name: string | null;
+  selected_environment_is_production: boolean;
+  has_selected_environment_key: boolean;
+  selected_experiment_id: number | null;
+  limitations: string[];
+}
+
+export interface LiveWorkspaceOverviewResponse {
+  session: LiveSessionStateResponse;
+  selected_experiment_data: LiveExperimentDataView | null;
+  peek_decision: PeekDecisionReport | null;
+  overall_status: VerificationStatus;
+  headline: string;
+  explanation: string;
+  recommendation: string;
+  checks: CheckResult[];
 }

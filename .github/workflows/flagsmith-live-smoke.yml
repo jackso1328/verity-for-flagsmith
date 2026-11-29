@@ -380,6 +380,43 @@ jobs:
           cat "$(dirname "${CHECK_OUTPUT_FILE}")/verity_check_statuses.env" >> "${GITHUB_ENV}"
           rm -f "${CHECK_OUTPUT_FILE}" "$(dirname "${CHECK_OUTPUT_FILE}")/verity_check_statuses.env"
 
+          echo "=== Verify Live Workspace API (/api/v1/live/connect & /overview) against live Flagsmith ==="
+          python - <<'PY'
+          import os
+          import sys
+          from fastapi.testclient import TestClient
+          from verity.api import create_app
+
+          client = TestClient(create_app())
+          conn = client.post("/api/v1/live/connect", json={"use_server_env": True})
+          if conn.status_code != 200:
+              print(f"::error::/api/v1/live/connect failed with HTTP {conn.status_code}", file=sys.stderr)
+              sys.exit(1)
+          body = conn.json()
+          raw_env_secret = os.environ.get("VERITY_FLAGSMITH_ENVIRONMENT_KEY", "")
+          raw_admin_secret = os.environ.get("VERITY_FLAGSMITH_ADMIN_API_KEY", "")
+          if (raw_env_secret and raw_env_secret in conn.text) or (raw_admin_secret and raw_admin_secret in conn.text):
+              print("::error::Live session response leaked a raw Flagsmith secret!", file=sys.stderr)
+              sys.exit(1)
+          if not body.get("connected"):
+              print(f"::error::Expected connected=True, got {body.get('connected')!r}", file=sys.stderr)
+              sys.exit(1)
+          if len(body.get("organisations", [])) < 1 or len(body.get("projects", [])) < 1 or len(body.get("environments", [])) < 1:
+              print(f"::error::Expected >=1 discovered org, project, and environment against live Flagsmith", file=sys.stderr)
+              sys.exit(1)
+
+          ov = client.get("/api/v1/live/overview")
+          if ov.status_code != 200:
+              print(f"::error::/api/v1/live/overview failed with HTTP {ov.status_code}", file=sys.stderr)
+              sys.exit(1)
+          print(
+              f"Live Workspace API verified: connected={body['connected']}, "
+              f"orgs={len(body['organisations'])}, projects={len(body['projects'])}, "
+              f"envs={len(body['environments'])}, warehouses={len(body['warehouses'])}",
+              flush=True,
+          )
+          PY
+
       - name: Write GitHub Actions Job Summary
         if: always()
         run: |

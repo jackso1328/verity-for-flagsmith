@@ -1,48 +1,96 @@
 import { useEffect, useState } from "react";
 import {
+  connectLiveFlagsmith,
+  disconnectLiveSession,
   evaluateVerdict,
-  fetchHealth,
+  fetchLiveExperimentDetail,
+  fetchLiveOverview,
+  fetchLiveSession,
   fetchPresets,
   runCanary,
+  runGuardedLiveCanary,
   runPeekAnalyze,
   runPeekSimulation,
+  selectLiveResources,
 } from "./api";
-import { AppSidebar, type NavPage } from "./components/AppSidebar";
+import { AppSidebar } from "./components/AppSidebar";
 import { ErrorState } from "./components/States";
 import { Topbar } from "./components/Topbar";
-import { CanaryPage } from "./pages/CanaryPage";
-import { FlagsmithCiPage } from "./pages/FlagsmithCiPage";
-import { OverviewPage } from "./pages/OverviewPage";
+import { DemoCanaryPage } from "./pages/DemoCanaryPage";
+import { DemoCiGuidePage } from "./pages/DemoCiGuidePage";
+import { DemoOverviewPage } from "./pages/DemoOverviewPage";
+import { DemoWalkthroughPage } from "./pages/DemoWalkthroughPage";
+import { LiveCanaryPage } from "./pages/LiveCanaryPage";
+import { LiveCiPage } from "./pages/LiveCiPage";
+import { LiveConnectWizardPage } from "./pages/LiveConnectWizardPage";
+import { LiveExperimentsPage } from "./pages/LiveExperimentsPage";
+import { LiveOverviewPage } from "./pages/LiveOverviewPage";
+import { LivePeekGuardPage } from "./pages/LivePeekGuardPage";
+import { LiveSettingsPage } from "./pages/LiveSettingsPage";
 import { PeekGuardPage } from "./pages/PeekGuardPage";
+import { WorkspaceEntryPage } from "./pages/WorkspaceEntryPage";
 import type {
   CanaryReport,
   CanarySpec,
-  ExecutionMode,
+  DemoNavPage,
   ExperimentDecisionInput,
-  HealthReport,
+  LiveCanaryGuardedRequest,
+  LiveConnectRequest,
+  LiveExperimentDataView,
+  LiveNavPage,
+  LiveSelectRequest,
+  LiveSessionStateResponse,
+  LiveWorkspaceOverviewResponse,
   PeekDecisionReport,
   PeekSimulationConfig,
   PeekSimulationResult,
   ScenarioPreset,
   VerityVerdictReport,
+  WorkspaceScreen,
 } from "./types";
 
+const EMPTY_LIVE_SESSION: LiveSessionStateResponse = {
+  connected: false,
+  server_env_available: false,
+  api_url: null,
+  auth_scheme: null,
+  connection_status: "UNKNOWN",
+  connection_checks: [],
+  organisations: [],
+  projects: [],
+  environments: [],
+  warehouses: [],
+  experiments: [],
+  selected_project_id: null,
+  selected_environment_id: null,
+  selected_environment_name: null,
+  selected_environment_is_production: false,
+  has_selected_environment_key: false,
+  selected_experiment_id: null,
+  limitations: [],
+};
+
 export default function App() {
-  const [activePage, setActivePage] = useState<NavPage>("overview");
+  const [screen, setScreen] = useState<WorkspaceScreen>("entry");
+  const [demoWalkthroughCompleted, setDemoWalkthroughCompleted] =
+    useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
-  const [presets, setPresets] = useState<ScenarioPreset[]>([]);
-  const [flagsmithConfigured, setFlagsmithConfigured] = useState(false);
-  const [missingVars, setMissingVars] = useState<string[]>([]);
+  /* ========================================================================
+     DEMO WORKSPACE STATE (100% isolated — zero Flagsmith network calls)
+     ======================================================================== */
+  const [demoPage, setDemoPage] = useState<DemoNavPage>("demo_overview");
+  const [demoLoaded, setDemoLoaded] = useState(false);
+  const [demoPresets, setDemoPresets] = useState<ScenarioPreset[]>([]);
+  const [demoPresetId, setDemoPresetId] = useState("checkout_peeking_yellow");
+  const [demoVerdict, setDemoVerdict] = useState<VerityVerdictReport | null>(
+    null,
+  );
+  const [demoVerdictLoading, setDemoVerdictLoading] = useState(false);
 
-  const [selectedPresetId, setSelectedPresetId] = useState("checkout_peeking_yellow");
-  const [overviewMode, setOverviewMode] = useState<ExecutionMode>("sandbox_simulation");
-  const [verdict, setVerdict] = useState<VerityVerdictReport | null>(null);
-  const [verdictLoading, setVerdictLoading] = useState(true);
-
-  const [canaryMode, setCanaryMode] = useState<ExecutionMode>("sandbox_simulation");
-  const [canarySpec, setCanarySpec] = useState<CanarySpec>({
-    experiment_name: "checkout-canary",
+  const [demoCanarySpec, setDemoCanarySpec] = useState<CanarySpec>({
+    experiment_name: "checkout_redesign",
     feature_name: "checkout_design_canary",
     expected_event_name: "purchase",
     control_key: "control",
@@ -53,10 +101,11 @@ export default function App() {
     fault_mode: "none",
     seed: 42,
   });
-  const [canaryReport, setCanaryReport] = useState<CanaryReport | null>(null);
-  const [canaryLoading, setCanaryLoading] = useState(false);
+  const [demoCanaryReport, setDemoCanaryReport] =
+    useState<CanaryReport | null>(null);
+  const [demoCanaryLoading, setDemoCanaryLoading] = useState(false);
 
-  const [simConfig, setSimConfig] = useState<PeekSimulationConfig>({
+  const [demoSimConfig, setDemoSimConfig] = useState<PeekSimulationConfig>({
     simulations: 5000,
     baseline_rate: 0.1,
     max_n_per_arm: 1000,
@@ -64,155 +113,480 @@ export default function App() {
     alpha: 0.05,
     seed: 42,
   });
-  const [simResult, setSimResult] = useState<PeekSimulationResult | null>(null);
-  const [simLoading, setSimLoading] = useState(false);
+  const [demoSimResult, setDemoSimResult] =
+    useState<PeekSimulationResult | null>(null);
+  const [demoSimLoading, setDemoSimLoading] = useState(false);
 
-  const [decisionInput, setDecisionInput] = useState<ExperimentDecisionInput>({
-    experiment_name: "checkout-redesign",
-    control_visitors: 1000,
-    control_conversions: 100,
-    treatment_visitors: 1000,
-    treatment_conversions: 122,
-    planned_n_per_arm: 2500,
-    looks_performed: 7,
-    nominal_alpha: 0.05,
-    expected_treatment_traffic_share: 0.5,
-    reported_win_probability: 0.96,
-    simulations: 2000,
+  const [demoDecisionInput, setDemoDecisionInput] =
+    useState<ExperimentDecisionInput>({
+      experiment_name: "checkout_redesign",
+      control_visitors: 1000,
+      control_conversions: 100,
+      treatment_visitors: 1000,
+      treatment_conversions: 122,
+      planned_n_per_arm: 2500,
+      looks_performed: 7,
+      nominal_alpha: 0.05,
+      expected_treatment_traffic_share: 0.5,
+      reported_win_probability: 0.96,
+      simulations: 2000,
+      seed: 42,
+    });
+  const [demoDecisionReport, setDemoDecisionReport] =
+    useState<PeekDecisionReport | null>(null);
+  const [demoDecisionLoading, setDemoDecisionLoading] = useState(false);
+
+  /* ========================================================================
+     LIVE WORKSPACE STATE (Backed strictly by real Flagsmith API responses)
+     ======================================================================== */
+  const [livePage, setLivePage] = useState<LiveNavPage>("live_overview");
+  const [liveSession, setLiveSession] =
+    useState<LiveSessionStateResponse>(EMPTY_LIVE_SESSION);
+  const [liveOverview, setLiveOverview] =
+    useState<LiveWorkspaceOverviewResponse | null>(null);
+  const [liveExperimentData, setLiveExperimentData] =
+    useState<LiveExperimentDataView | null>(null);
+  const [liveLoading, setLiveLoading] = useState(false);
+
+  const [liveCanarySpec, setLiveCanarySpec] = useState<CanarySpec>({
+    experiment_name: "live-canary",
+    feature_name: "verity_canary_flag",
+    expected_event_name: "purchase",
+    control_key: "control",
+    treatment_key: "treatment",
+    exposures_per_variant: 50,
+    control_conversion_rate: 0.1,
+    treatment_conversion_rate: 0.14,
+    fault_mode: "none",
     seed: 42,
   });
-  const [decisionReport, setDecisionReport] = useState<PeekDecisionReport | null>(null);
-  const [decisionLoading, setDecisionLoading] = useState(false);
+  const [liveCanaryReport, setLiveCanaryReport] =
+    useState<CanaryReport | null>(null);
+  const [liveCanaryLoading, setLiveCanaryLoading] = useState(false);
 
-  const [healthReport, setHealthReport] = useState<HealthReport | null>(null);
-  const [healthLoading, setHealthLoading] = useState(false);
-  const [lastCheckWasDeep, setLastCheckWasDeep] = useState(false);
+  const [liveDecisionInput, setLiveDecisionInput] =
+    useState<ExperimentDecisionInput>({
+      experiment_name: "manual-snapshot",
+      control_visitors: 500,
+      control_conversions: 50,
+      treatment_visitors: 500,
+      treatment_conversions: 60,
+      planned_n_per_arm: 2000,
+      looks_performed: 5,
+      nominal_alpha: 0.05,
+      expected_treatment_traffic_share: 0.5,
+      reported_win_probability: null,
+      simulations: 2000,
+      seed: 42,
+    });
+  const [liveDecisionReport, setLiveDecisionReport] =
+    useState<PeekDecisionReport | null>(null);
+  const [liveDecisionLoading, setLiveDecisionLoading] = useState(false);
 
-  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [liveSimConfig, setLiveSimConfig] = useState<PeekSimulationConfig>({
+    simulations: 5000,
+    baseline_rate: 0.1,
+    max_n_per_arm: 1000,
+    looks: 10,
+    alpha: 0.05,
+    seed: 42,
+  });
+  const [liveSimResult, setLiveSimResult] =
+    useState<PeekSimulationResult | null>(null);
+  const [liveSimLoading, setLiveSimLoading] = useState(false);
 
-  useEffect(() => {
-    void (async () => {
-      setVerdictLoading(true);
-      try {
-        const meta = await fetchPresets();
-        setPresets(meta.presets);
-        setFlagsmithConfigured(meta.flagsmith_configured);
-        setMissingVars(meta.missing_flagsmith_vars);
-
-        const initial = meta.presets[0];
-        if (initial) {
-          setSelectedPresetId(initial.id);
-          const v = await evaluateVerdict(
-            "sandbox_simulation",
-            initial.canary_spec,
-            initial.decision_input,
-          );
-          setVerdict(v);
-          setCanaryReport(v.canary);
-          setDecisionReport(v.peek_guard);
-          setSimResult(v.peek_guard.simulation);
-        }
-
-        const shallow = await fetchHealth(false);
-        setHealthReport(shallow);
-        setLastCheckWasDeep(false);
-      } catch (err) {
-        setErrorMessage(err instanceof Error ? err.message : String(err));
-      } finally {
-        setVerdictLoading(false);
+  /* ========================================================================
+     DEMO ACTIONS
+     ======================================================================== */
+  async function ensureDemoInitialized() {
+    if (demoLoaded) return;
+    setDemoVerdictLoading(true);
+    setErrorMessage(null);
+    try {
+      const meta = await fetchPresets();
+      setDemoPresets(meta.presets);
+      const initial = meta.presets[0];
+      if (initial) {
+        setDemoPresetId(initial.id);
+        const v = await evaluateVerdict(
+          "sandbox_simulation",
+          initial.canary_spec,
+          initial.decision_input,
+        );
+        setDemoVerdict(v);
+        setDemoCanaryReport(v.canary);
+        setDemoDecisionReport(v.peek_guard);
+        setDemoSimResult(v.peek_guard.simulation);
       }
-    })();
-  }, []);
+      setDemoLoaded(true);
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : String(err));
+    } finally {
+      setDemoVerdictLoading(false);
+    }
+  }
 
-  async function handleSelectPreset(preset: ScenarioPreset, mode: ExecutionMode) {
-    setSelectedPresetId(preset.id);
-    setVerdictLoading(true);
+  function handleEnterDemoMode() {
+    setErrorMessage(null);
+    if (demoWalkthroughCompleted) {
+      setScreen("demo");
+      void ensureDemoInitialized();
+    } else {
+      setScreen("demo_walkthrough");
+    }
+  }
+
+  function handleCompleteWalkthrough() {
+    setDemoWalkthroughCompleted(true);
+    setScreen("demo");
+    void ensureDemoInitialized();
+  }
+
+  async function handleSelectDemoPreset(preset: ScenarioPreset) {
+    setDemoPresetId(preset.id);
+    setDemoVerdictLoading(true);
     setErrorMessage(null);
     try {
       const next = await evaluateVerdict(
-        mode,
+        "sandbox_simulation",
         preset.canary_spec,
         preset.decision_input,
       );
-      setVerdict(next);
+      setDemoVerdict(next);
     } catch (err) {
       setErrorMessage(err instanceof Error ? err.message : String(err));
     } finally {
-      setVerdictLoading(false);
+      setDemoVerdictLoading(false);
     }
   }
 
-  async function handleRunCanary() {
-    setCanaryLoading(true);
+  async function handleRunDemoCanary() {
+    setDemoCanaryLoading(true);
     setErrorMessage(null);
     try {
-      const res = await runCanary(canaryMode, canarySpec);
-      setCanaryReport(res);
+      const res = await runCanary("sandbox_simulation", demoCanarySpec);
+      setDemoCanaryReport(res);
     } catch (err) {
       setErrorMessage(err instanceof Error ? err.message : String(err));
     } finally {
-      setCanaryLoading(false);
+      setDemoCanaryLoading(false);
     }
   }
 
-  async function handleRunSimulation() {
-    setSimLoading(true);
+  async function handleRunDemoSim() {
+    setDemoSimLoading(true);
     setErrorMessage(null);
     try {
-      const res = await runPeekSimulation(simConfig);
-      setSimResult(res);
+      const res = await runPeekSimulation(demoSimConfig);
+      setDemoSimResult(res);
     } catch (err) {
       setErrorMessage(err instanceof Error ? err.message : String(err));
     } finally {
-      setSimLoading(false);
+      setDemoSimLoading(false);
     }
   }
 
-  async function handleAnalyzeExperiment() {
-    setDecisionLoading(true);
+  async function handleAnalyzeDemoDecision() {
+    setDemoDecisionLoading(true);
     setErrorMessage(null);
     try {
-      const res = await runPeekAnalyze(decisionInput);
-      setDecisionReport(res);
+      const res = await runPeekAnalyze(demoDecisionInput);
+      setDemoDecisionReport(res);
     } catch (err) {
       setErrorMessage(err instanceof Error ? err.message : String(err));
     } finally {
-      setDecisionLoading(false);
+      setDemoDecisionLoading(false);
     }
   }
 
-  async function handleRunHealthCheck(deep: boolean) {
-    setHealthLoading(true);
+  /* ========================================================================
+     LIVE ACTIONS
+     ======================================================================== */
+  async function handleEnterLiveMode() {
     setErrorMessage(null);
     try {
-      const res = await fetchHealth(deep);
-      setHealthReport(res);
-      setLastCheckWasDeep(deep);
-    } catch (err) {
-      setErrorMessage(err instanceof Error ? err.message : String(err));
-    } finally {
-      setHealthLoading(false);
+      const current = await fetchLiveSession();
+      setLiveSession(current);
+      if (current.connected) {
+        setScreen("live");
+        await refreshLiveWorkspace();
+      } else {
+        setScreen("live_wizard");
+      }
+    } catch {
+      setScreen("live_wizard");
     }
   }
 
+  async function handleLiveConnect(
+    req: LiveConnectRequest,
+  ): Promise<LiveSessionStateResponse> {
+    const res = await connectLiveFlagsmith(req);
+    setLiveSession(res);
+    setLiveCanaryReport(null);
+    setLiveDecisionReport(null);
+    return res;
+  }
+
+  async function handleLiveSelectResources(
+    req: LiveSelectRequest,
+  ): Promise<LiveSessionStateResponse> {
+    const res = await selectLiveResources(req);
+    setLiveSession(res);
+    if (res.selected_experiment_id !== null) {
+      try {
+        const detail = await fetchLiveExperimentDetail(
+          res.selected_experiment_id,
+        );
+        setLiveExperimentData(detail);
+      } catch {
+        setLiveExperimentData(null);
+      }
+    } else {
+      setLiveExperimentData(null);
+    }
+    return res;
+  }
+
+  async function refreshLiveWorkspace() {
+    setLiveLoading(true);
+    setErrorMessage(null);
+    try {
+      const ov = await fetchLiveOverview();
+      setLiveOverview(ov);
+      setLiveSession(ov.session);
+      setLiveExperimentData(ov.selected_experiment_data);
+      if (ov.peek_decision) {
+        setLiveDecisionReport(ov.peek_decision);
+      }
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : String(err));
+    } finally {
+      setLiveLoading(false);
+    }
+  }
+
+  async function handleFinishLiveWizard() {
+    setScreen("live");
+    setLivePage("live_overview");
+    await refreshLiveWorkspace();
+  }
+
+  async function handleSelectLiveExperiment(experimentId: number) {
+    setLiveLoading(true);
+    setErrorMessage(null);
+    try {
+      const sess = await selectLiveResources({ experiment_id: experimentId });
+      setLiveSession(sess);
+      const detail = await fetchLiveExperimentDetail(experimentId);
+      setLiveExperimentData(detail);
+      const ov = await fetchLiveOverview();
+      setLiveOverview(ov);
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : String(err));
+    } finally {
+      setLiveLoading(false);
+    }
+  }
+
+  async function handleRunLiveCanary(req: LiveCanaryGuardedRequest) {
+    setLiveCanaryLoading(true);
+    setErrorMessage(null);
+    try {
+      const res = await runGuardedLiveCanary(req);
+      setLiveCanaryReport(res);
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : String(err));
+    } finally {
+      setLiveCanaryLoading(false);
+    }
+  }
+
+  async function handleAnalyzeLiveDecision(
+    overrideInput?: ExperimentDecisionInput,
+  ) {
+    setLiveDecisionLoading(true);
+    setErrorMessage(null);
+    try {
+      const res = await runPeekAnalyze(overrideInput ?? liveDecisionInput);
+      setLiveDecisionReport(res);
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : String(err));
+    } finally {
+      setLiveDecisionLoading(false);
+    }
+  }
+
+  async function handleRunLiveSim() {
+    setLiveSimLoading(true);
+    setErrorMessage(null);
+    try {
+      const res = await runPeekSimulation(liveSimConfig);
+      setLiveSimResult(res);
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : String(err));
+    } finally {
+      setLiveSimLoading(false);
+    }
+  }
+
+  async function handleDisconnectLive() {
+    setErrorMessage(null);
+    try {
+      const cleared = await disconnectLiveSession();
+      setLiveSession(cleared);
+      setLiveOverview(null);
+      setLiveExperimentData(null);
+      setLiveCanaryReport(null);
+      setLiveDecisionReport(null);
+      setScreen("entry");
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : String(err));
+    }
+  }
+
+  // Check passive session status once only if returning to entry is unnecessary;
+  // keep initial load completely credential-free and Flagsmith-network-free!
+  useEffect(() => {
+    // No network calls to Flagsmith on entry screen load.
+  }, []);
+
+  /* ========================================================================
+     RENDER BY WORKSPACE SCREEN
+     ======================================================================== */
+  if (screen === "entry") {
+    return (
+      <WorkspaceEntryPage
+        onSelectDemo={handleEnterDemoMode}
+        onSelectLive={() => void handleEnterLiveMode()}
+        hasActiveLiveSession={liveSession.connected}
+        liveApiUrl={liveSession.api_url}
+      />
+    );
+  }
+
+  if (screen === "demo_walkthrough") {
+    return (
+      <DemoWalkthroughPage
+        onComplete={handleCompleteWalkthrough}
+        onBackToEntry={() => setScreen("entry")}
+      />
+    );
+  }
+
+  if (screen === "live_wizard") {
+    return (
+      <LiveConnectWizardPage
+        session={liveSession}
+        onConnect={handleLiveConnect}
+        onSelectResources={handleLiveSelectResources}
+        onFinishWizard={() => void handleFinishLiveWizard()}
+        onBackToEntry={() => setScreen("entry")}
+      />
+    );
+  }
+
+  if (screen === "demo") {
+    return (
+      <div className="app-layout">
+        <AppSidebar
+          workspaceKind="demo"
+          activePage={demoPage}
+          onNavigateDemo={setDemoPage}
+          onSwitchWorkspace={() => setScreen("entry")}
+          onReplayWalkthrough={() => setScreen("demo_walkthrough")}
+          mobileOpen={mobileMenuOpen}
+          onCloseMobile={() => setMobileMenuOpen(false)}
+        />
+
+        <div className="workspace">
+          <Topbar
+            workspaceKind="demo"
+            activePage={demoPage}
+            onOpenMobileMenu={() => setMobileMenuOpen(true)}
+            onSwitchWorkspace={() => setScreen("entry")}
+          />
+
+          <main className="main-content">
+            {errorMessage && (
+              <ErrorState
+                message={errorMessage}
+                onDismiss={() => setErrorMessage(null)}
+              />
+            )}
+
+            {demoPage === "demo_overview" && (
+              <DemoOverviewPage
+                presets={demoPresets}
+                selectedPresetId={demoPresetId}
+                onSelectPreset={(p) => void handleSelectDemoPreset(p)}
+                verdict={demoVerdict}
+                loading={demoVerdictLoading}
+                onNavigateDemo={setDemoPage}
+              />
+            )}
+
+            {demoPage === "demo_canary" && (
+              <DemoCanaryPage
+                spec={demoCanarySpec}
+                onChangeSpec={setDemoCanarySpec}
+                onRunCanary={() => void handleRunDemoCanary()}
+                report={demoCanaryReport}
+                loading={demoCanaryLoading}
+              />
+            )}
+
+            {demoPage === "demo_peek" && (
+              <PeekGuardPage
+                simConfig={demoSimConfig}
+                onChangeSimConfig={setDemoSimConfig}
+                onRunSimulation={() => void handleRunDemoSim()}
+                simResult={demoSimResult}
+                simLoading={demoSimLoading}
+                decisionInput={demoDecisionInput}
+                onChangeDecisionInput={setDemoDecisionInput}
+                onAnalyzeExperiment={() => void handleAnalyzeDemoDecision()}
+                decisionReport={demoDecisionReport}
+                decisionLoading={demoDecisionLoading}
+              />
+            )}
+
+            {demoPage === "demo_ci" && (
+              <DemoCiGuidePage
+                onOpenLiveWizard={() => void handleEnterLiveMode()}
+              />
+            )}
+          </main>
+        </div>
+      </div>
+    );
+  }
+
+  // Live Flagsmith Workspace
   return (
     <div className="app-layout">
       <AppSidebar
-        activePage={activePage}
-        onNavigate={setActivePage}
-        flagsmithConfigured={flagsmithConfigured}
-        missingVarsCount={missingVars.length}
+        workspaceKind="live"
+        activePage={livePage}
+        onNavigateLive={setLivePage}
+        onSwitchWorkspace={() => setScreen("entry")}
+        liveApiUrl={liveSession.api_url}
+        liveEnvName={liveSession.selected_environment_name}
+        liveConnectionStatus={liveSession.connection_status}
         mobileOpen={mobileMenuOpen}
         onCloseMobile={() => setMobileMenuOpen(false)}
       />
 
       <div className="workspace">
         <Topbar
-          activePage={activePage}
-          flagsmithConfigured={flagsmithConfigured}
-          healthStatus={healthReport?.status ?? null}
+          workspaceKind="live"
+          activePage={livePage}
+          liveEnvName={liveSession.selected_environment_name}
+          liveStatus={
+            liveOverview?.overall_status ?? liveSession.connection_status
+          }
           onOpenMobileMenu={() => setMobileMenuOpen(true)}
-          onNavigate={setActivePage}
+          onSwitchWorkspace={() => setScreen("entry")}
         />
 
         <main className="main-content">
@@ -223,57 +597,83 @@ export default function App() {
             />
           )}
 
-          {activePage === "overview" && (
-            <OverviewPage
-              presets={presets}
-              selectedPresetId={selectedPresetId}
-              evalMode={overviewMode}
-              onChangeEvalMode={setOverviewMode}
-              onSelectPreset={(preset, mode) =>
-                void handleSelectPreset(preset, mode)
+          {livePage === "live_overview" && (
+            <LiveOverviewPage
+              session={liveSession}
+              overview={liveOverview}
+              loading={liveLoading}
+              onRefresh={() => void refreshLiveWorkspace()}
+              onNavigateLive={setLivePage}
+            />
+          )}
+
+          {livePage === "live_experiments" && (
+            <LiveExperimentsPage
+              environmentName={liveSession.selected_environment_name}
+              experiments={liveSession.experiments}
+              selectedExperimentId={liveSession.selected_experiment_id}
+              experimentData={liveExperimentData}
+              loading={liveLoading}
+              onSelectExperiment={(id) => void handleSelectLiveExperiment(id)}
+              onRefreshExperiment={() => {
+                if (liveSession.selected_experiment_id !== null) {
+                  void handleSelectLiveExperiment(
+                    liveSession.selected_experiment_id,
+                  );
+                }
+              }}
+              onNavigateLive={setLivePage}
+            />
+          )}
+
+          {livePage === "live_canary" && (
+            <LiveCanaryPage
+              session={liveSession}
+              spec={liveCanarySpec}
+              onChangeSpec={setLiveCanarySpec}
+              report={liveCanaryReport}
+              loading={liveCanaryLoading}
+              onRunLiveCanary={(req) => void handleRunLiveCanary(req)}
+              onNavigateLive={setLivePage}
+            />
+          )}
+
+          {livePage === "live_peek" && (
+            <LivePeekGuardPage
+              experimentData={liveExperimentData}
+              decisionInput={liveDecisionInput}
+              onChangeDecisionInput={setLiveDecisionInput}
+              onAnalyzeExperiment={(override) =>
+                void handleAnalyzeLiveDecision(override)
               }
-              verdict={verdict}
-              loading={verdictLoading}
-              flagsmithConfigured={flagsmithConfigured}
+              decisionReport={liveDecisionReport}
+              decisionLoading={liveDecisionLoading}
+              simConfig={liveSimConfig}
+              onChangeSimConfig={setLiveSimConfig}
+              onRunSimulation={() => void handleRunLiveSim()}
+              simResult={liveSimResult}
+              simLoading={liveSimLoading}
+              onNavigateLive={setLivePage}
             />
           )}
 
-          {activePage === "canary" && (
-            <CanaryPage
-              mode={canaryMode}
-              onChangeMode={setCanaryMode}
-              spec={canarySpec}
-              onChangeSpec={setCanarySpec}
-              onRunCanary={() => void handleRunCanary()}
-              report={canaryReport}
-              loading={canaryLoading}
-              flagsmithConfigured={flagsmithConfigured}
+          {livePage === "live_ci" && (
+            <LiveCiPage
+              session={liveSession}
+              experimentData={liveExperimentData}
             />
           )}
 
-          {activePage === "peek" && (
-            <PeekGuardPage
-              simConfig={simConfig}
-              onChangeSimConfig={setSimConfig}
-              onRunSimulation={() => void handleRunSimulation()}
-              simResult={simResult}
-              simLoading={simLoading}
-              decisionInput={decisionInput}
-              onChangeDecisionInput={setDecisionInput}
-              onAnalyzeExperiment={() => void handleAnalyzeExperiment()}
-              decisionReport={decisionReport}
-              decisionLoading={decisionLoading}
-            />
-          )}
-
-          {activePage === "ci" && (
-            <FlagsmithCiPage
-              flagsmithConfigured={flagsmithConfigured}
-              missingVars={missingVars}
-              healthReport={healthReport}
-              healthLoading={healthLoading}
-              lastCheckWasDeep={lastCheckWasDeep}
-              onRunHealthCheck={(deep) => void handleRunHealthCheck(deep)}
+          {livePage === "live_settings" && (
+            <LiveSettingsPage
+              session={liveSession}
+              onSelectResources={async (req) => {
+                const updated = await handleLiveSelectResources(req);
+                await refreshLiveWorkspace();
+                return updated;
+              }}
+              onOpenWizard={() => setScreen("live_wizard")}
+              onDisconnect={() => void handleDisconnectLive()}
             />
           )}
         </main>

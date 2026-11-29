@@ -1,4 +1,4 @@
-import { BarChart3, Info, Loader2, Play, ShieldAlert } from "lucide-react";
+import { BarChart3, Info, Loader2, Play } from "lucide-react";
 import { CheckRow } from "../components/CheckRow";
 import { FormField } from "../components/FormField";
 import { MetricCard } from "../components/MetricCard";
@@ -90,14 +90,22 @@ export function PeekGuardPage({
     <>
       <PageHeader
         eyebrow={
-          <>
-            <ShieldAlert size={14} />
-            <span>Statistical safety</span>
-          </>
+          <span className="mode-pill mode-pill-demo">
+            Simulated Demo · Peek Guard
+          </span>
         }
         title="Peek Guard"
-        subtitle="Understand how repeated experiment checks affect false-positive risk and whether your current experiment is ready for a decision."
+        subtitle="Understand how repeated experiment checks affect false-positive risk and evaluate sample experiment snapshots offline."
       />
+
+      <div className="context-banner sandbox">
+        <Info size={16} />
+        <div>
+          <strong>Simulated sample snapshot:</strong> Counts below are preloaded
+          with synthetic sample data from <span className="mono">checkout_redesign</span>{" "}
+          (no Flagsmith credentials required). You can edit any parameter freely.
+        </div>
+      </div>
 
       {/* B & C: A/A Simulation Section */}
       <SectionCard

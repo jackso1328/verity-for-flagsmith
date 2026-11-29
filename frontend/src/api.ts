@@ -4,6 +4,12 @@ import type {
   ExecutionMode,
   ExperimentDecisionInput,
   HealthReport,
+  LiveCanaryGuardedRequest,
+  LiveConnectRequest,
+  LiveExperimentDataView,
+  LiveSelectRequest,
+  LiveSessionStateResponse,
+  LiveWorkspaceOverviewResponse,
   PeekDecisionReport,
   PeekSimulationConfig,
   PeekSimulationResult,
@@ -13,15 +19,29 @@ import type {
 
 async function requestJson<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(path, {
+    credentials: "include",
     headers: { "Content-Type": "application/json" },
     ...init,
   });
   if (!response.ok) {
     const text = await response.text();
-    throw new Error(`HTTP ${response.status}: ${text.slice(0, 240)}`);
+    let cleanDetail = text.slice(0, 280);
+    try {
+      const parsed = JSON.parse(text) as { detail?: unknown };
+      if (typeof parsed.detail === "string") {
+        cleanDetail = parsed.detail;
+      }
+    } catch {
+      // Keep raw text fallback when non-JSON error body is returned.
+    }
+    throw new Error(cleanDetail || `HTTP ${response.status}`);
   }
   return (await response.json()) as T;
 }
+
+/* ==========================================================================
+   Offline / Demo & Core Statistical Endpoints (Never require Flagsmith creds)
+   ========================================================================== */
 
 export function fetchPresets(): Promise<PresetsResponse> {
   return requestJson<PresetsResponse>("/api/v1/presets");
@@ -71,5 +91,58 @@ export function runPeekAnalyze(
   return requestJson<PeekDecisionReport>("/api/v1/peek/analyze", {
     method: "POST",
     body: JSON.stringify(input),
+  });
+}
+
+/* ==========================================================================
+   Live Flagsmith Workspace Endpoints (Server-held session via HttpOnly cookie)
+   ========================================================================== */
+
+export function fetchLiveSession(): Promise<LiveSessionStateResponse> {
+  return requestJson<LiveSessionStateResponse>("/api/v1/live/session");
+}
+
+export function connectLiveFlagsmith(
+  req: LiveConnectRequest,
+): Promise<LiveSessionStateResponse> {
+  return requestJson<LiveSessionStateResponse>("/api/v1/live/connect", {
+    method: "POST",
+    body: JSON.stringify(req),
+  });
+}
+
+export function disconnectLiveSession(): Promise<LiveSessionStateResponse> {
+  return requestJson<LiveSessionStateResponse>("/api/v1/live/session", {
+    method: "DELETE",
+  });
+}
+
+export function selectLiveResources(
+  req: LiveSelectRequest,
+): Promise<LiveSessionStateResponse> {
+  return requestJson<LiveSessionStateResponse>("/api/v1/live/select", {
+    method: "POST",
+    body: JSON.stringify(req),
+  });
+}
+
+export function fetchLiveOverview(): Promise<LiveWorkspaceOverviewResponse> {
+  return requestJson<LiveWorkspaceOverviewResponse>("/api/v1/live/overview");
+}
+
+export function fetchLiveExperimentDetail(
+  experimentId: number,
+): Promise<LiveExperimentDataView> {
+  return requestJson<LiveExperimentDataView>(
+    `/api/v1/live/experiments/${experimentId}`,
+  );
+}
+
+export function runGuardedLiveCanary(
+  req: LiveCanaryGuardedRequest,
+): Promise<CanaryReport> {
+  return requestJson<CanaryReport>("/api/v1/live/canary/run", {
+    method: "POST",
+    body: JSON.stringify(req),
   });
 }
