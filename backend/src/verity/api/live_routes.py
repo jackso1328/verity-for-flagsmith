@@ -154,9 +154,7 @@ def _serialize_session(
 
 def _validate_http_url(raw_url: str | None) -> str:
     if not raw_url or not raw_url.strip():
-        raise HTTPException(
-            status_code=400, detail="Flagsmith API base URL is required."
-        )
+        raise HTTPException(status_code=400, detail="Flagsmith API base URL is required.")
     cleaned = raw_url.strip().rstrip("/")
     parsed = urlparse(cleaned)
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
@@ -225,27 +223,21 @@ def build_live_router(
             scheme,
             settings.flagsmith_request_timeout_seconds,
         ) as client:
-            checks, overall_status, disc, warehouses, experiments = (
-                verify_connection_and_discover(
-                    client,
-                    initial_env_key.get_secret_value() if initial_env_key else None,
-                )
+            checks, overall_status, disc, warehouses, experiments = verify_connection_and_discover(
+                client,
+                initial_env_key.get_secret_value() if initial_env_key else None,
             )
 
         # Match supplied environment key against discovered environments if present.
         env_keys_map = {e.id: SecretStr(e.api_key) for e in disc.environments}
         selected_env_id: int | None = None
-        selected_proj_id: int | None = (
-            disc.projects[0].id if len(disc.projects) == 1 else None
-        )
+        selected_proj_id: int | None = disc.projects[0].id if len(disc.projects) == 1 else None
         selected_env_secret = initial_env_key
         selected_env_label = initial_env_name
 
         if initial_env_key is not None:
             raw_supplied = initial_env_key.get_secret_value()
-            matched = next(
-                (e for e in disc.environments if e.api_key == raw_supplied), None
-            )
+            matched = next((e for e in disc.environments if e.api_key == raw_supplied), None)
             if matched is not None:
                 selected_env_id = matched.id
                 selected_env_label = matched.name
@@ -262,9 +254,7 @@ def build_live_router(
         selected_exp_id = experiments[0].id if len(experiments) == 1 else None
 
         # Only create an authenticated session if API reached & auth accepted!
-        auth_check = next(
-            (c for c in checks if c.name == "authentication_accepted"), None
-        )
+        auth_check = next((c for c in checks if c.name == "authentication_accepted"), None)
         if auth_check is None or auth_check.status is not VerificationStatus.GREEN:
             return LiveSessionStateResponse(
                 connected=False,
@@ -323,9 +313,7 @@ def build_live_router(
     ) -> LiveSessionStateResponse:
         session = session_store.get(verity_live_session)
         if session is None:
-            raise HTTPException(
-                status_code=401, detail="No active Live Flagsmith session."
-            )
+            raise HTTPException(status_code=401, detail="No active Live Flagsmith session.")
 
         if req.project_id is not None:
             session.selected_project_id = req.project_id
@@ -379,9 +367,7 @@ def build_live_router(
                         )
                     )
                     session.experiments = parse_experiments(
-                        client.get_json(
-                            f"/api/v1/environments/{raw_env_key}/experiments/"
-                        )
+                        client.get_json(f"/api/v1/environments/{raw_env_key}/experiments/")
                     )
                 except FlagsmithError as exc:
                     raise HTTPException(
@@ -432,9 +418,7 @@ def build_live_router(
     ) -> LiveWorkspaceOverviewResponse:
         session = session_store.get(verity_live_session)
         if session is None:
-            raise HTTPException(
-                status_code=401, detail="No active Live Flagsmith session."
-            )
+            raise HTTPException(status_code=401, detail="No active Live Flagsmith session.")
 
         checks: list[CheckResult] = list(session.connection_checks)
         exp_view: LiveExperimentDataView | None = None
@@ -539,12 +523,9 @@ def build_live_router(
             recommendation = "Inspect the failed check below before trusting experiment results."
         elif exp_view is not None and not exp_view.results_accessible:
             headline = "Connected to Flagsmith — Experiment results not accessible yet"
-            explanation = (
-                exp_view.results_unavailable_reason
-                or (
-                    "Experiment metadata was retrieved, but statistical visitor and "
-                    "conversion counts are not available."
-                )
+            explanation = exp_view.results_unavailable_reason or (
+                "Experiment metadata was retrieved, but statistical visitor and "
+                "conversion counts are not available."
             )
             recommendation = (
                 "Ensure warehouse events are flowing and Flagsmith has computed "

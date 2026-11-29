@@ -95,7 +95,13 @@ class DiscoveryOutcome:
 def verify_connection_and_discover(
     client: FlagsmithClient,
     environment_key: str | None,
-) -> tuple[list[CheckResult], VerificationStatus, DiscoveryOutcome, list[WarehouseConnectionInfo], list[ExperimentSummary]]:
+) -> tuple[
+    list[CheckResult],
+    VerificationStatus,
+    DiscoveryOutcome,
+    list[WarehouseConnectionInfo],
+    list[ExperimentSummary],
+]:
     """Run real Flagsmith connection checks and discover accessible resources.
 
     Returns ``(checks, overall_status, discovery, warehouses, experiments)``.
@@ -185,12 +191,25 @@ def verify_connection_and_discover(
                 ),
             )
         )
-        try:
-            environments = parse_environments(client.get_json("/api/v1/environments/"))
-        except FlagsmithError as exc:
+        if projects:
+            seen_env_ids: set[int] = set()
+            for proj in projects:
+                try:
+                    proj_envs = parse_environments(
+                        client.get_json(f"/api/v1/environments/?project={proj.id}")
+                    )
+                    for env_item in proj_envs:
+                        if env_item.id not in seen_env_ids:
+                            seen_env_ids.add(env_item.id)
+                            environments.append(env_item)
+                except FlagsmithError as exc:
+                    limitations.append(
+                        f"Could not list environments for project '{proj.name}' ({exc}); "
+                        "provide an Environment API key manually if needed."
+                    )
+        else:
             limitations.append(
-                f"Automatic environment listing is unavailable for this credential ({exc}); "
-                "provide an Environment API key manually."
+                "No accessible projects returned; provide an Environment API key manually."
             )
     elif checks[-1].name != "authentication_accepted":
         # Neither /organisations/ nor /projects/ succeeded cleanly; try environment if provided.
@@ -207,8 +226,7 @@ def verify_connection_and_discover(
                         name="authentication_accepted",
                         status=VerificationStatus.GREEN,
                         summary=(
-                            "Credential accepted for environment-scoped "
-                            "experimentation endpoints."
+                            "Credential accepted for environment-scoped experimentation endpoints."
                         ),
                     )
                 )
@@ -313,17 +331,14 @@ def verify_connection_and_discover(
     try:
         if not warehouses:
             warehouses = parse_warehouse_connections(
-                client.get_json(
-                    f"/api/v1/environments/{resolved_env_key}/warehouse-connections/"
-                )
+                client.get_json(f"/api/v1/environments/{resolved_env_key}/warehouse-connections/")
             )
         checks.append(
             CheckResult(
                 name="environment_accessible",
                 status=VerificationStatus.GREEN,
                 summary=(
-                    "Target Flagsmith environment is accessible with "
-                    "environment-admin permissions."
+                    "Target Flagsmith environment is accessible with environment-admin permissions."
                 ),
             )
         )
@@ -415,8 +430,7 @@ def verify_connection_and_discover(
                 name="experiments_readable",
                 status=VerificationStatus.GREEN,
                 summary=(
-                    f"Experiments endpoint is readable "
-                    f"({len(experiments)} experiment(s) found)."
+                    f"Experiments endpoint is readable ({len(experiments)} experiment(s) found)."
                 ),
             )
         )
@@ -576,7 +590,9 @@ def build_live_experiment_data_view(
         trt = treatments[0]
         ctrl_conv = round(ctrl.total_metric_sum)
         trt_conv = round(trt.total_metric_sum)
-        if 0 <= ctrl_conv <= ctrl.exposures and 0 <= trt_conv <= trt.exposures and trt.exposures > 0:
+        valid_ctrl = 0 <= ctrl_conv <= ctrl.exposures
+        valid_trt = 0 <= trt_conv <= trt.exposures and trt.exposures > 0
+        if valid_ctrl and valid_trt:
             base.can_populate_peek_guard = True
             base.mapped_control_visitors = ctrl.exposures
             base.mapped_control_conversions = ctrl_conv
@@ -601,6 +617,4 @@ def inspect_live_experiment(
     except FlagsmithNotFound:
         return build_live_experiment_data_view(detail, None)
     except FlagsmithError as exc:
-        return build_live_experiment_data_view(
-            detail, None, results_fetch_error=str(exc)
-        )
+        return build_live_experiment_data_view(detail, None, results_fetch_error=str(exc))

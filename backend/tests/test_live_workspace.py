@@ -55,9 +55,7 @@ def test_connect_missing_or_invalid_url_rejected() -> None:
     client = _make_app(lambda r: httpx.Response(200, json=[]))
     r1 = client.post("/api/v1/live/connect", json={"api_url": "", "admin_api_key": "k"})
     assert r1.status_code == 400
-    r2 = client.post(
-        "/api/v1/live/connect", json={"api_url": "not-http", "admin_api_key": "k"}
-    )
+    r2 = client.post("/api/v1/live/connect", json={"api_url": "not-http", "admin_api_key": "k"})
     assert r2.status_code == 400
     r3 = client.post(
         "/api/v1/live/connect",
@@ -118,6 +116,8 @@ def test_connect_discovers_resources_redacts_env_keys_and_handles_results() -> N
                 200, json=[{"id": 10, "name": "Checkout Platform", "organisation": 1}]
             )
         if p == "/api/v1/environments/":
+            if req.url.params.get("project") != "10":
+                return httpx.Response(400, json=["Invalid or missing value for project parameter."])
             return httpx.Response(
                 200,
                 json={
@@ -279,9 +279,7 @@ def test_connect_discovers_resources_redacts_env_keys_and_handles_results() -> N
     assert data["environments"][1]["looks_like_production"] is True
 
     # 2. Select Development environment (#100) and experiment #42
-    sel = client.post(
-        "/api/v1/live/select", json={"environment_id": 100, "experiment_id": 42}
-    )
+    sel = client.post("/api/v1/live/select", json={"environment_id": 100, "experiment_id": 42})
     assert sel.status_code == 200
     assert len(sel.json()["experiments"]) == 2
 
